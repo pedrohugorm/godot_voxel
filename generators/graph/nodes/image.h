@@ -4,6 +4,8 @@
 #include "../image_range_grid.h"
 #include "../node_type_db.h"
 #include "../voxel_sparse_mask.h"
+#include "../voxel_site_field.h"
+#include "../voxel_carve_field.h"
 
 namespace zylann::voxel::pg {
 
@@ -331,6 +333,108 @@ void register_image_nodes(Span<NodeType> types) {
 		};
 		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
 			ctx.set_output(0, math::Interval(0.f, 1.f));
+		};
+	}
+	{
+		// Starfall: the sites on a body (SiteFieldData): one of pad, fill floor, cut weight, fill weight at (x, y, z)
+		struct Params {
+			const SiteFieldData *sites;
+			int output;
+		};
+		NodeType &t = types[VoxelGraphFunction::NODE_SITE_FIELD];
+		t.name = "SiteField";
+		t.category = CATEGORY_GENERATE;
+		t.inputs.push_back(NodeType::Port("x", 0.f, VoxelGraphFunction::AUTO_CONNECT_X));
+		t.inputs.push_back(NodeType::Port("y", 0.f, VoxelGraphFunction::AUTO_CONNECT_Y));
+		t.inputs.push_back(NodeType::Port("z", 0.f, VoxelGraphFunction::AUTO_CONNECT_Z));
+		t.outputs.push_back(NodeType::Port("out"));
+		t.params.push_back(NodeType::Param("sites", Image::get_class_static(), nullptr));
+		t.params.push_back(NodeType::Param("output", Variant::INT, 0));
+		t.compile_func = [](CompileContext &ctx) {
+			Ref<Image> image = ctx.get_param(0);
+			if (image.is_null() || image->get_format() != Image::FORMAT_RF || image->get_width() != SiteFieldData::ROW) {
+				ctx.make_error(String(ZN_TTR("SiteField: sites must be an RF image, ROW floats per row")));
+				return;
+			}
+			const PackedByteArray bytes = image->get_data();
+			SiteFieldData *sites = ZN_NEW(SiteFieldData);
+			if (!sites->load(reinterpret_cast<const float *>(bytes.ptr()), image->get_height())) {
+				ZN_DELETE(sites);
+				ctx.make_error(String(ZN_TTR("SiteField: malformed sites")));
+				return;
+			}
+			Params p;
+			p.sites = sites;
+			p.output = int(ctx.get_param(1));
+			ctx.set_params(p);
+			ctx.add_delete_cleanup(sites);
+		};
+		t.process_buffer_func = [](Runtime::ProcessBufferContext &ctx) {
+			ZN_PROFILE_SCOPE_NAMED("NODE_SITE_FIELD");
+			const Runtime::Buffer &x = ctx.get_input(0);
+			const Runtime::Buffer &y = ctx.get_input(1);
+			const Runtime::Buffer &z = ctx.get_input(2);
+			Runtime::Buffer &out = ctx.get_output(0);
+			const Params p = ctx.get_params<Params>();
+			for (uint32_t i = 0; i < out.size; ++i) {
+				out.data[i] = p.sites->sample(x.data[i], y.data[i], z.data[i], p.output);
+			}
+		};
+		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
+			const Params p = ctx.get_params<Params>();
+			ctx.set_output(0, p.sites->range(ctx.get_input(0), ctx.get_input(1), ctx.get_input(2), p.output));
+		};
+	}
+	{
+		// Starfall: the structures carved into the ground (CarveFieldData): −distance to the nearest envelope, or NONE
+		struct Params {
+			const CarveFieldData *carves;
+		};
+		NodeType &t = types[VoxelGraphFunction::NODE_CARVE_FIELD];
+		t.name = "CarveField";
+		t.category = CATEGORY_GENERATE;
+		t.inputs.push_back(NodeType::Port("x", 0.f, VoxelGraphFunction::AUTO_CONNECT_X));
+		t.inputs.push_back(NodeType::Port("y", 0.f, VoxelGraphFunction::AUTO_CONNECT_Y));
+		t.inputs.push_back(NodeType::Port("z", 0.f, VoxelGraphFunction::AUTO_CONNECT_Z));
+		t.outputs.push_back(NodeType::Port("out"));
+		t.params.push_back(NodeType::Param("index", Image::get_class_static(), nullptr));
+		t.params.push_back(NodeType::Param("bricks", Image::get_class_static(), nullptr));
+		t.compile_func = [](CompileContext &ctx) {
+			Ref<Image> index = ctx.get_param(0);
+			Ref<Image> bricks = ctx.get_param(1);
+			if (index.is_null() || index->get_format() != Image::FORMAT_RF || index->get_width() != CarveFieldData::ROW ||
+					bricks.is_null() || bricks->get_format() != Image::FORMAT_RH || bricks->get_width() != 512) {
+				ctx.make_error(String(ZN_TTR("CarveField: index must be RF 16 wide, bricks RH 512 wide")));
+				return;
+			}
+			const PackedByteArray ib = index->get_data();
+			const PackedByteArray bb = bricks->get_data();
+			CarveFieldData *carves = ZN_NEW(CarveFieldData);
+			if (!carves->load(reinterpret_cast<const float *>(ib.ptr()), index->get_width() * index->get_height(),
+						reinterpret_cast<const uint16_t *>(bb.ptr()), bricks->get_height())) {
+				ZN_DELETE(carves);
+				ctx.make_error(String(ZN_TTR("CarveField: malformed carves")));
+				return;
+			}
+			Params p;
+			p.carves = carves;
+			ctx.set_params(p);
+			ctx.add_delete_cleanup(carves);
+		};
+		t.process_buffer_func = [](Runtime::ProcessBufferContext &ctx) {
+			ZN_PROFILE_SCOPE_NAMED("NODE_CARVE_FIELD");
+			const Runtime::Buffer &x = ctx.get_input(0);
+			const Runtime::Buffer &y = ctx.get_input(1);
+			const Runtime::Buffer &z = ctx.get_input(2);
+			Runtime::Buffer &out = ctx.get_output(0);
+			const Params p = ctx.get_params<Params>();
+			for (uint32_t i = 0; i < out.size; ++i) {
+				out.data[i] = p.carves->sample(x.data[i], y.data[i], z.data[i]);
+			}
+		};
+		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
+			const Params p = ctx.get_params<Params>();
+			ctx.set_output(0, p.carves->range(ctx.get_input(0), ctx.get_input(1), ctx.get_input(2)));
 		};
 	}
 }
