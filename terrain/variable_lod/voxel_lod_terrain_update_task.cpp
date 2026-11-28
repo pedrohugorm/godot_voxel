@@ -339,6 +339,8 @@ void send_mesh_requests(
 			task->data = data_ptr;
 			task->require_visual = mesh_to_update.require_visual;
 			task->collision_hint = settings.collision_enabled;
+			task->build_collision_shape = settings.collision_enabled && settings.threaded_collision_shapes &&
+					(settings.collision_lod_count == 0 || lod_index < settings.collision_lod_count);
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 			task->detail_texture_settings = settings.detail_texture_settings;
 			task->detail_texture_generator_override = settings.detail_texture_generator_override;

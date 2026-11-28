@@ -49,6 +49,10 @@ public:
 #endif
 
 	static int debug_get_running_count();
+	// Starfall: collision shapes built on meshing threads since start, and the microseconds they took.
+	static uint64_t get_threaded_collision_shape_count();
+	static uint64_t get_threaded_collision_shape_usec();
+	static uint64_t get_threaded_collision_face_count();
 
 	// 3x3x3 or 4x4x4 grid of voxel blocks.
 	FixedArray<std::shared_ptr<VoxelBuffer>, constants::MAX_BLOCK_COUNT_PER_REQUEST> blocks;
@@ -62,6 +66,9 @@ public:
 	bool require_visual = true;
 	// If true, a collision mesh is required if possible
 	bool collision_hint = false;
+	// Starfall: if true, the collision shape is built here, on the meshing thread, instead of on the main thread
+	// when the mesh is applied.
+	bool build_collision_shape = false;
 	// If true, the mesh will be used in a context with LOD, which might require a few extra things in the way it is
 	// built
 	bool lod_hint = false;
@@ -97,6 +104,8 @@ private:
 	VoxelMesher::Output _surfaces_output;
 	Ref<Mesh> _mesh;
 	Ref<Mesh> _shadow_occluder_mesh;
+	Ref<Shape3D> _collision_shape;
+	bool _has_collision_shape = false;
 	StdVector<uint16_t> _mesh_material_indices; // Indexed by mesh surface
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 	std::shared_ptr<DetailTextureOutput> _detail_textures;

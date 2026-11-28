@@ -38,6 +38,9 @@ public:
 
 	uint64_t last_collider_update_time = 0;
 	UniquePtr<VoxelMesher::Output> deferred_collider_data;
+	// Starfall: a deferred update whose shape a mesh task already built (null when the block has no surface).
+	Ref<Shape3D> deferred_collision_shape;
+	bool has_deferred_collision_shape = false;
 
 	int32_t col_vertex_end = -1;
 	int32_t col_index_end = -1;

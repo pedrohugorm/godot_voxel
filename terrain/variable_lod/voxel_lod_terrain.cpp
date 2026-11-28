@@ -5,6 +5,7 @@
 #include "../../engine/voxel_engine_gd.h"
 #include "../../engine/voxel_engine_updater.h"
 #include "../../meshers/blocky/voxel_mesher_blocky.h"
+#include "../../meshers/mesh_block_task.h"
 #include "../../meshers/transvoxel/voxel_mesher_transvoxel.h"
 #include "../../storage/voxel_buffer_gd.h"
 #include "../../streams/load_all_blocks_data_task.h"
@@ -991,6 +992,27 @@ bool VoxelLodTerrain::get_generate_collisions() const {
 void VoxelLodTerrain::set_collision_lod_count(int lod_count) {
 	ERR_FAIL_COND(lod_count < 0);
 	_collision_lod_count = static_cast<unsigned int>(math::min(lod_count, get_lod_count()));
+	_update_data->settings.collision_lod_count = _collision_lod_count;
+}
+
+void VoxelLodTerrain::set_threaded_collision_shapes(bool enabled) {
+	_update_data->settings.threaded_collision_shapes = enabled;
+}
+
+bool VoxelLodTerrain::get_threaded_collision_shapes() const {
+	return _update_data->settings.threaded_collision_shapes;
+}
+
+Dictionary VoxelLodTerrain::get_collision_build_stats() const {
+	Dictionary d;
+	d["main_thread_shapes"] = static_cast<int64_t>(_main_thread_collision_shapes);
+	d["main_thread_build_usec"] = static_cast<int64_t>(_main_thread_collision_build_usec);
+	d["main_thread_apply_usec"] = static_cast<int64_t>(_main_thread_collision_apply_usec);
+	d["attached_shapes"] = static_cast<int64_t>(_collision_shapes_attached);
+	d["threaded_shapes"] = static_cast<int64_t>(MeshBlockTask::get_threaded_collision_shape_count());
+	d["threaded_faces"] = static_cast<int64_t>(MeshBlockTask::get_threaded_collision_face_count());
+	d["threaded_build_usec"] = static_cast<int64_t>(MeshBlockTask::get_threaded_collision_shape_usec());
+	return d;
 }
 
 int VoxelLodTerrain::get_collision_lod_count() const {
@@ -1835,6 +1857,8 @@ inline void set_block_collision_shape(
 	block.set_collision_mask(terrain.get_collision_mask());
 	block.last_collider_update_time = now;
 	block.deferred_collider_data.reset();
+	block.deferred_collision_shape.unref();
+	block.has_deferred_collision_shape = false;
 }
 
 void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
@@ -2145,16 +2169,41 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 		if (_collision_update_delay == 0 ||
 			static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
 			ZN_ASSERT(_mesher.is_valid());
-			Ref<Shape3D> collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
+			const uint64_t then_usec = Time::get_singleton()->get_ticks_usec();
+			Ref<Shape3D> collision_shape;
+			if (ob.has_collision_shape) {
+				// Starfall: built by the mesh task, Jolt's tree included
+				collision_shape = ob.collision_shape;
+			} else {
+				collision_shape = make_collision_shape_from_mesher_output(ob.surfaces, **_mesher);
+				if (collision_shape.is_valid()) {
+					++_main_thread_collision_shapes;
+				}
+				_main_thread_collision_build_usec += Time::get_singleton()->get_ticks_usec() - then_usec;
+			}
+			if (collision_shape.is_valid()) {
+				++_collision_shapes_attached;
+			}
 			set_block_collision_shape(*this, *block, collision_shape, now);
 			block->set_collision_enabled(collision_active);
+			_main_thread_collision_apply_usec += Time::get_singleton()->get_ticks_usec() - then_usec;
 
 		} else {
-			if (block->deferred_collider_data == nullptr) {
+			if (block->deferred_collider_data == nullptr && !block->has_deferred_collision_shape) {
 				_deferred_collision_updates_per_lod[ob.lod].push_back(ob.position);
-				block->deferred_collider_data = make_unique_instance<VoxelMesher::Output>();
 			}
-			*block->deferred_collider_data = std::move(ob.surfaces);
+			if (ob.has_collision_shape) {
+				block->deferred_collider_data.reset();
+				block->deferred_collision_shape = ob.collision_shape;
+				block->has_deferred_collision_shape = true;
+			} else {
+				if (block->deferred_collider_data == nullptr) {
+					block->deferred_collider_data = make_unique_instance<VoxelMesher::Output>();
+				}
+				*block->deferred_collider_data = std::move(ob.surfaces);
+				block->deferred_collision_shape.unref();
+				block->has_deferred_collision_shape = false;
+			}
 		}
 	}
 
@@ -2383,7 +2432,8 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec) 
 			const Vector3i block_pos = deferred_collision_updates[i];
 			VoxelMeshBlockVLT *block = mesh_map.get_block(block_pos);
 
-			if (block == nullptr || block->deferred_collider_data == nullptr) {
+			if (block == nullptr ||
+				(block->deferred_collider_data == nullptr && !block->has_deferred_collision_shape)) {
 				// Block was unloaded or no longer needs a collision update
 				unordered_remove(deferred_collision_updates, i);
 				--i;
@@ -2393,13 +2443,25 @@ void VoxelLodTerrain::process_deferred_collision_updates(uint32_t timeout_msec) 
 			const uint64_t now = get_ticks_msec();
 
 			if (static_cast<int>(now - block->last_collider_update_time) > _collision_update_delay) {
+				const uint64_t then_usec = Time::get_singleton()->get_ticks_usec();
 				Ref<Shape3D> collision_shape;
-				if (_mesher.is_valid()) {
+				if (block->has_deferred_collision_shape) {
+					// Starfall: built by the mesh task
+					collision_shape = block->deferred_collision_shape;
+				} else if (_mesher.is_valid()) {
 					collision_shape =
 							make_collision_shape_from_mesher_output(*block->deferred_collider_data, **_mesher);
+					if (collision_shape.is_valid()) {
+						++_main_thread_collision_shapes;
+					}
+					_main_thread_collision_build_usec += Time::get_singleton()->get_ticks_usec() - then_usec;
+				}
+				if (collision_shape.is_valid()) {
+					++_collision_shapes_attached;
 				}
 
 				set_block_collision_shape(*this, *block, collision_shape, now);
+				_main_thread_collision_apply_usec += Time::get_singleton()->get_ticks_usec() - then_usec;
 
 				unordered_remove(deferred_collision_updates, i);
 				--i;
@@ -3893,6 +3955,11 @@ void VoxelLodTerrain::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("is_area_meshed", "area_in_voxels", "lod_index"), &Self::_b_is_area_meshed);
 	ClassDB::bind_method(D_METHOD("set_generator_keep_blocks", "generator"), &Self::set_generator_keep_blocks);
+	ClassDB::bind_method(
+			D_METHOD("set_threaded_collision_shapes", "enabled"), &Self::set_threaded_collision_shapes
+	);
+	ClassDB::bind_method(D_METHOD("get_threaded_collision_shapes"), &Self::get_threaded_collision_shapes);
+	ClassDB::bind_method(D_METHOD("get_collision_build_stats"), &Self::get_collision_build_stats);
 	ClassDB::bind_method(D_METHOD("regenerate_area", "area_in_voxels"), &Self::_b_regenerate_area);
 	ClassDB::bind_method(D_METHOD("take_applied_mesh_blocks"), &Self::_b_take_applied_mesh_blocks);
 

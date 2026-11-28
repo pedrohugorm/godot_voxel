@@ -2,10 +2,18 @@
 #include "../storage/voxel_data.h"
 #include "../terrain/voxel_mesh_block.h"
 #include "../util/dstack.h"
+#include "../util/godot/classes/concave_polygon_shape_3d.h"
+#if defined(ZN_GODOT)
+#include "modules/modules_enabled.gen.h"
+#ifdef MODULE_JOLT_PHYSICS_ENABLED
+#include "modules/jolt_physics/jolt_shape_set_data_now.h"
+#endif
+#endif
 #include "../util/godot/classes/mesh.h"
 #include "../util/io/log.h"
 #include "../util/math/conv.h"
 #include "../util/profiling.h"
+#include "../util/profiling_clock.h"
 // #include "../util/string/format.h" // Debug
 #include "../engine/voxel_engine.h"
 
@@ -304,7 +312,22 @@ Ref<ArrayMesh> build_mesh(Array surface) {
 
 namespace {
 std::atomic_int g_debug_mesh_tasks_count = { 0 };
+std::atomic_uint64_t g_threaded_collision_shape_count = { 0 };
+std::atomic_uint64_t g_threaded_collision_shape_usec = { 0 };
+std::atomic_uint64_t g_threaded_collision_face_count = { 0 };
 } // namespace
+
+uint64_t MeshBlockTask::get_threaded_collision_face_count() {
+	return g_threaded_collision_face_count;
+}
+
+uint64_t MeshBlockTask::get_threaded_collision_shape_count() {
+	return g_threaded_collision_shape_count;
+}
+
+uint64_t MeshBlockTask::get_threaded_collision_shape_usec() {
+	return g_threaded_collision_shape_usec;
+}
 
 MeshBlockTask::MeshBlockTask() : _voxels(VoxelBuffer::ALLOCATOR_POOL) {
 	++g_debug_mesh_tasks_count;
@@ -598,6 +621,34 @@ void MeshBlockTask::build_mesh() {
 		_has_mesh_resource = false;
 	}
 
+	// Starfall: build the collision shape here rather than on the main thread. Creating a shape RID and setting its
+	// faces is thread-safe with Jolt (its shape owner is thread-safe, the shape is not attached to anything yet),
+	// and Jolt builds its triangle tree when the faces are set (jolt_concave_polygon_shape_3d patch), so the main
+	// thread only attaches a finished shape.
+	if (build_collision_shape) {
+		ZN_PROFILE_SCOPE_NAMED("Collision shape");
+		ProfilingClock clock;
+		const Ref<ConcavePolygonShape3D> shape = make_collision_shape_from_mesher_output(_surfaces_output, **mesher);
+#ifdef MODULE_JOLT_PHYSICS_ENABLED
+		if (shape.is_valid()) {
+			// The resource's own set_data went through PhysicsServer3DWrapMT, which queues calls from this thread for
+			// the main thread. Hand the same faces to Jolt here, so it builds now; the queued call then finds the
+			// same faces and keeps the built shape.
+			Dictionary data;
+			data["faces"] = shape->get_faces();
+			data["backface_collision"] = shape->is_backface_collision_enabled();
+			jolt_shape_set_data_now(shape->get_rid(), data);
+		}
+#endif
+		_collision_shape = shape;
+		_has_collision_shape = true;
+		g_threaded_collision_shape_usec += clock.get_elapsed_microseconds();
+		if (shape.is_valid()) {
+			++g_threaded_collision_shape_count;
+			g_threaded_collision_face_count += shape->get_faces().size() / 3;
+		}
+	}
+
 	_has_run = true;
 }
 
@@ -640,6 +691,8 @@ void MeshBlockTask::apply_result() {
 			o.mesh_material_indices = std::move(_mesh_material_indices);
 			o.has_mesh_resource = _has_mesh_resource;
 			o.visual_was_required = require_visual;
+			o.collision_shape = _collision_shape;
+			o.has_collision_shape = _has_collision_shape;
 #ifdef VOXEL_ENABLE_SMOOTH_MESHING
 			o.detail_textures = _detail_textures;
 #endif

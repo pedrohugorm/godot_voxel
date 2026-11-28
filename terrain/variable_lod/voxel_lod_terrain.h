@@ -155,6 +155,12 @@ public:
 		return _data->get_bounds();
 	}
 
+	// Starfall: build collision shapes in mesh tasks (worker threads) instead of on the main thread. On by default.
+	void set_threaded_collision_shapes(bool enabled);
+	bool get_threaded_collision_shapes() const;
+	// Starfall: shapes built on the main thread and the time spent, and those built by mesh tasks (all terrains).
+	Dictionary get_collision_build_stats() const;
+
 	void set_collision_update_delay(int delay_msec);
 	int get_collision_update_delay() const;
 
@@ -415,6 +421,10 @@ private:
 	unsigned int _collision_mask = 1;
 	float _collision_margin = constants::DEFAULT_COLLISION_MARGIN;
 	int _collision_update_delay = 0;
+	uint64_t _main_thread_collision_shapes = 0;
+	uint64_t _main_thread_collision_build_usec = 0;
+	uint64_t _main_thread_collision_apply_usec = 0;
+	uint64_t _collision_shapes_attached = 0;
 	FixedArray<StdVector<Vector3i>, constants::MAX_LOD> _deferred_collision_updates_per_lod;
 
 	float _lod_fade_duration = 0.f;

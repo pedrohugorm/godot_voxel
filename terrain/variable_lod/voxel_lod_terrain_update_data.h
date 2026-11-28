@@ -76,6 +76,9 @@ struct VoxelLodTerrainUpdateData {
 		// If streaming is disabled, this option has no effect.
 		bool cache_generated_blocks = false;
 		bool collision_enabled = true;
+		// Starfall: collision shapes are built by mesh tasks for LODs below this count (0 means all LODs).
+		bool threaded_collision_shapes = true;
+		unsigned int collision_lod_count = 0;
 		bool detail_textures_use_gpu = false;
 		bool generator_use_gpu = false;
 		uint8_t detail_texture_generator_override_begin_lod_index = 0;
