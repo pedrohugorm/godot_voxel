@@ -37,6 +37,9 @@ public:
 	void load_voxel_blocks(Span<VoxelStream::VoxelQueryData> p_blocks) override;
 	void save_voxel_blocks(Span<VoxelStream::VoxelQueryData> p_blocks) override;
 
+	// Erases a block's voxels: loading it then finds nothing (the generator's data). Starfall patch 0008.
+	void delete_voxel_block(Vector3i position_in_blocks, int lod_index);
+
 #ifdef VOXEL_ENABLE_INSTANCER
 	bool supports_instance_blocks() const override;
 	void load_instance_blocks(Span<VoxelStream::InstancesQueryData> out_blocks) override;

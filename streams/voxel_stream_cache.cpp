@@ -2,7 +2,11 @@
 
 namespace zylann::voxel {
 
-bool VoxelStreamCache::load_voxel_block(Vector3i position, uint8_t lod_index, VoxelBuffer &out_voxels) {
+VoxelStreamCache::LoadResult VoxelStreamCache::load_voxel_block(
+		Vector3i position,
+		uint8_t lod_index,
+		VoxelBuffer &out_voxels
+) {
 	const Lod &lod = _cache[lod_index];
 
 	RWLockRead rlock(lod.rw_lock);
@@ -11,13 +15,16 @@ bool VoxelStreamCache::load_voxel_block(Vector3i position, uint8_t lod_index, Vo
 
 	if (it == lod.blocks.end()) {
 		// Not in cache, will have to query
-		return false;
+		return NOT_CACHED;
 
 	} else {
 		const Block &block = it->second;
 		if (!block.has_voxels) {
 			// Has a block in cache but there is no voxel data
-			return false;
+			return NOT_CACHED;
+		}
+		if (block.voxels_deleted) {
+			return DELETED;
 		}
 		// In cache, serve it
 
@@ -25,7 +32,26 @@ bool VoxelStreamCache::load_voxel_block(Vector3i position, uint8_t lod_index, Vo
 		// and the requests wants us to populate the buffer it provides
 		block.voxels.copy_to(out_voxels, true);
 
-		return true;
+		return FOUND;
+	}
+}
+
+void VoxelStreamCache::delete_voxel_block(Vector3i position, uint8_t lod_index) {
+	Lod &lod = _cache[lod_index];
+	RWLockWrite wlock(lod.rw_lock);
+	auto it = lod.blocks.find(position);
+	if (it == lod.blocks.end()) {
+		Block b;
+		b.position = position;
+		b.lod = lod_index;
+		b.has_voxels = true;
+		b.voxels_deleted = true;
+		lod.blocks.insert(std::make_pair(position, std::move(b)));
+		++_count;
+	} else {
+		it->second.voxels.clear();
+		it->second.has_voxels = true;
+		it->second.voxels_deleted = true;
 	}
 }
 
@@ -53,6 +79,7 @@ void VoxelStreamCache::save_voxel_block(Vector3i position, uint8_t lod_index, Vo
 		// Cached already, overwrite
 		voxels.move_to(it->second.voxels);
 		it->second.has_voxels = true;
+		it->second.voxels_deleted = false;
 	}
 }
 

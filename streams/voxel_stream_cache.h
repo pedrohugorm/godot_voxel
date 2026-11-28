@@ -34,11 +34,17 @@ public:
 		Block() : voxels(VoxelBuffer::ALLOCATOR_POOL) {}
 	};
 
-	// Copies cached block into provided buffer
-	bool load_voxel_block(Vector3i position, uint8_t lod_index, VoxelBuffer &out_voxels);
+	enum LoadResult { NOT_CACHED, FOUND, DELETED };
+
+	// Copies cached block into provided buffer. DELETED: the block was deleted and is not saved yet (the database
+	// still holds the old data, so the caller must not query it).
+	LoadResult load_voxel_block(Vector3i position, uint8_t lod_index, VoxelBuffer &out_voxels);
 
 	// Stores provided block into the cache. The cache will take ownership of the provided data.
 	void save_voxel_block(Vector3i position, uint8_t lod_index, VoxelBuffer &voxels);
+
+	// Marks a block's voxels deleted; the next flush erases them from the database. Starfall patch 0008.
+	void delete_voxel_block(Vector3i position, uint8_t lod_index);
 
 #ifdef VOXEL_ENABLE_INSTANCER
 	// Copies cached data into the provided pointer. A new instance will be made if found.

@@ -189,11 +189,16 @@ void VoxelStreamSQLite::load_voxel_blocks(Span<VoxelStream::VoxelQueryData> p_bl
 			continue;
 		}
 
-		if (_cache.load_voxel_block(pos, q.lod_index, q.voxel_buffer)) {
-			q.result = RESULT_BLOCK_FOUND;
-
-		} else {
-			blocks_to_load.push_back(i);
+		switch (_cache.load_voxel_block(pos, q.lod_index, q.voxel_buffer)) {
+			case VoxelStreamCache::FOUND:
+				q.result = RESULT_BLOCK_FOUND;
+				break;
+			case VoxelStreamCache::DELETED:
+				q.result = RESULT_BLOCK_NOT_FOUND;
+				break;
+			case VoxelStreamCache::NOT_CACHED:
+				blocks_to_load.push_back(i);
+				break;
 		}
 	}
 
@@ -754,7 +759,18 @@ bool VoxelStreamSQLite::copy_blocks_to_other_sqlite_stream(Ref<VoxelStreamSQLite
 	return success;
 }
 
+void VoxelStreamSQLite::delete_voxel_block(Vector3i position_in_blocks, int lod_index) {
+	ZN_ASSERT_RETURN(lod_index >= 0 && lod_index < constants::MAX_LOD);
+	_cache.delete_voxel_block(position_in_blocks, lod_index);
+	if (_cache.get_indicative_block_count() >= CACHE_SIZE) {
+		flush_cache();
+	}
+}
+
 void VoxelStreamSQLite::_bind_methods() {
+	ClassDB::bind_method(
+			D_METHOD("delete_voxel_block", "position_in_blocks", "lod_index"), &VoxelStreamSQLite::delete_voxel_block
+	);
 	ClassDB::bind_method(D_METHOD("set_database_path", "path"), &VoxelStreamSQLite::set_database_path);
 	ClassDB::bind_method(D_METHOD("get_database_path"), &VoxelStreamSQLite::get_database_path);
 
