@@ -259,6 +259,10 @@ namespace zylann::voxel::ops {
 
 // Operations
 
+// Despite the name, works on every SDF depth: VoxelBuffer::write_box passes the channel's raw storage type
+// (uint8/uint16/uint32), and each overload decodes it the way that depth is stored. Previously only the 16-bit form
+// existed, so a 32-bit (float) SDF channel had its float bits read as a quantised int16 and every edited voxel
+// became 0 (Starfall patch 0004).
 template <typename Op, typename Shape>
 struct SdfOperation16bit {
 	Op op;
@@ -268,6 +272,27 @@ struct SdfOperation16bit {
 				op(s16_to_snorm(sdf) * constants::QUANTIZED_SDF_16_BITS_SCALE_INV, shape(to_vec3f(pos))) *
 				constants::QUANTIZED_SDF_16_BITS_SCALE
 		);
+	}
+	inline uint16_t operator()(Vector3i pos, uint16_t sdf) const {
+		return static_cast<uint16_t>((*this)(pos, static_cast<int16_t>(sdf)));
+	}
+	inline uint8_t operator()(Vector3i pos, uint8_t sdf) const {
+		return static_cast<uint8_t>(snorm_to_s8(
+				op(s8_to_snorm(static_cast<int8_t>(sdf)) * constants::QUANTIZED_SDF_8_BITS_SCALE_INV,
+				   shape(to_vec3f(pos))) *
+				constants::QUANTIZED_SDF_8_BITS_SCALE
+		));
+	}
+	// 32-bit: the SDF is a float stored as its bits
+	inline uint32_t operator()(Vector3i pos, uint32_t bits) const {
+		float sdf;
+		memcpy(&sdf, &bits, sizeof(float));
+		sdf = op(sdf, shape(to_vec3f(pos)));
+		memcpy(&bits, &sdf, sizeof(float));
+		return bits;
+	}
+	inline uint64_t operator()(Vector3i pos, uint64_t v) const {
+		return v; // no 64-bit SDF format exists
 	}
 };
 
