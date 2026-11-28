@@ -1457,6 +1457,53 @@ void set_inactive(
 	}
 }
 
+// Visual loads held back because their parent borders a region drawn two LODs coarser (retried next update)
+static thread_local StdVector<Vector3i> tls_deferred_visual_loads;
+static thread_local StdVector<unsigned int> tls_deferred_visual_lods;
+
+// Whether a face neighbour of a block (at lod_index) is drawn by a block coarser than lod_index: the neighbour exists
+// in the mesh map at lod_index but neither it nor any of its children is visually active, while a block of a coarser
+// LOD covering it is. A neighbour outside the LOD's box (not in the map) is coarser by design and is not counted: the
+// neighbouring rule of the boxes keeps subdividing blocks away from their LOD's edge.
+bool parent_borders_coarser_region(
+		const VoxelLodTerrainUpdateData::State &state,
+		Vector3i bpos,
+		unsigned int lod_index,
+		unsigned int lod_count
+) {
+	static const Vector3i dirs[6] = { Vector3i(1, 0, 0), Vector3i(-1, 0, 0), Vector3i(0, 1, 0),
+		Vector3i(0, -1, 0), Vector3i(0, 0, 1), Vector3i(0, 0, -1) };
+	const VoxelLodTerrainUpdateData::Lod &lod = state.lods[lod_index];
+	for (const Vector3i &d : dirs) {
+		const Vector3i npos = bpos + d;
+		auto it = lod.mesh_map_state.map.find(npos);
+		if (it == lod.mesh_map_state.map.end() || it->second.visual_active) {
+			continue;
+		}
+		bool finer = false;
+		if (lod_index > 0) {
+			const VoxelLodTerrainUpdateData::Lod &child_lod = state.lods[lod_index - 1];
+			for (unsigned int ci = 0; ci < 8 && !finer; ++ci) {
+				auto cit = child_lod.mesh_map_state.map.find(get_child_position(npos, ci));
+				finer = cit != child_lod.mesh_map_state.map.end() && cit->second.visual_active;
+			}
+		}
+		if (finer) {
+			continue;
+		}
+		// drawn coarser: an active ancestor covers it
+		Vector3i apos = npos;
+		for (unsigned int al = lod_index + 1; al < lod_count; ++al) {
+			apos = apos >> 1;
+			auto ait = state.lods[al].mesh_map_state.map.find(apos);
+			if (ait != state.lods[al].mesh_map_state.map.end() && ait->second.visual_active) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // Activates mesh blocks when they are loaded. Activates higher LODs and hides lower LODs when possible.
 // This essentially runs octree subdivision logic, but only from a specific node and its descendants.
 void update_mesh_block_load(
@@ -1537,6 +1584,17 @@ void update_mesh_block_load(
 				}
 			}
 
+			// Transvoxel stitches neighbours one LOD apart, not two. Showing the siblings next to a region still drawn
+			// by a block two LODs coarser (a face neighbour of the parent whose own group is not loaded yet, so its
+			// grandparent shows) opens cracks along that face. Keep the parent until that neighbour is drawn at the
+			// parent's LOD or finer; the event is tried again on the next update.
+			if (all_siblings_loaded && feature_index == MESH_VISUAL &&
+				parent_borders_coarser_region(state, parent_bpos, parent_lod_index, lod_count)) {
+				all_siblings_loaded = false;
+				tls_deferred_visual_loads.push_back(bpos);
+				tls_deferred_visual_lods.push_back(lod_index);
+			}
+
 			if (all_siblings_loaded) {
 				// Hide parent
 				set_inactive(parent_mesh_block, feature_index, parent_lod, parent_bpos);
@@ -1583,6 +1641,8 @@ void process_loaded_mesh_blocks_trigger_visibility_changes(
 		clipbox_streaming.loaded_mesh_blocks.clear();
 	}
 
+	tls_deferred_visual_loads.clear();
+	tls_deferred_visual_lods.clear();
 	for (const VoxelLodTerrainUpdateData::LoadedMeshBlockEvent event : tls_loaded_blocks) {
 		// TODO This isn't optimal. Cost of doing this is doubled if we want both visual and collision.
 		if (event.visual) {
@@ -1591,6 +1651,18 @@ void process_loaded_mesh_blocks_trigger_visibility_changes(
 		// TODO We should not need to run this at LODs that have no collision
 		if (event.collision) {
 			update_mesh_block_load(state, event.position, event.lod_index, lod_count, MESH_COLLIDER);
+		}
+	}
+	// held back (two LODs apart across the parent's face): tried again on the next update
+	if (tls_deferred_visual_loads.size() > 0) {
+		MutexLock mlock(clipbox_streaming.loaded_mesh_blocks_mutex);
+		for (unsigned int i = 0; i < tls_deferred_visual_loads.size(); ++i) {
+			VoxelLodTerrainUpdateData::LoadedMeshBlockEvent e;
+			e.position = tls_deferred_visual_loads[i];
+			e.lod_index = tls_deferred_visual_lods[i];
+			e.visual = true;
+			e.collision = false;
+			clipbox_streaming.loaded_mesh_blocks.push_back(e);
 		}
 	}
 
