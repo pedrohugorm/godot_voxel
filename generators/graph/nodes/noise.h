@@ -5,6 +5,7 @@
 #include "../../../util/noise/spot_noise.h"
 #include "../../../util/profiling.h"
 #include "../node_type_db.h"
+#include "../voxel_erosion.h"
 
 #ifdef VOXEL_ENABLE_FAST_NOISE_2
 #include "../../../util/noise/fast_noise_2.h"
@@ -951,6 +952,96 @@ void register_noise_nodes(Span<NodeType> types) {
 		// TODO Support shader code for the Spots3D node
 		// t.shader_gen_func = [](ShaderGenContext &ctx) {
 		// };
+	}
+	{
+		// Starfall: base noise with gully erosion (voxel_erosion.h), in metres
+		struct Params {
+			const ZN_FastNoiseLite *noise;
+			ErosionSettings settings;
+		};
+		NodeType &t = types[VoxelGraphFunction::NODE_EROSION];
+		t.name = "Erosion";
+		t.category = CATEGORY_GENERATE;
+		t.inputs.push_back(NodeType::Port("x", 0.f, VoxelGraphFunction::AUTO_CONNECT_X));
+		t.inputs.push_back(NodeType::Port("y", 0.f, VoxelGraphFunction::AUTO_CONNECT_Y));
+		t.inputs.push_back(NodeType::Port("z", 0.f, VoxelGraphFunction::AUTO_CONNECT_Z));
+		t.outputs.push_back(NodeType::Port("out"));
+		t.params.push_back(
+				NodeType::Param("noise", ZN_FastNoiseLite::get_class_static(), &create_resource_to_variant<ZN_FastNoiseLite>)
+		);
+		t.params.push_back(NodeType::Param("amplitude", Variant::FLOAT, 1000.f)); // 1
+		t.params.push_back(NodeType::Param("step", Variant::FLOAT, 100.f)); // 2
+		t.params.push_back(NodeType::Param("depth", Variant::FLOAT, 150.f)); // 3
+		t.params.push_back(NodeType::Param("size", Variant::FLOAT, 2000.f)); // 4
+		t.params.push_back(NodeType::Param("octaves", Variant::INT, 4)); // 5
+		t.params.push_back(NodeType::Param("gain", Variant::FLOAT, 0.5f)); // 6
+		t.params.push_back(NodeType::Param("lacunarity", Variant::FLOAT, 2.f)); // 7
+		t.params.push_back(NodeType::Param("slope_lo", Variant::FLOAT, 0.05f)); // 8
+		t.params.push_back(NodeType::Param("slope_hi", Variant::FLOAT, 0.35f)); // 9
+		t.params.push_back(NodeType::Param("strength", Variant::FLOAT, 1.f)); // 10
+		t.params.push_back(NodeType::Param("seed", Variant::INT, 0)); // 11
+		t.params.push_back(NodeType::Param("branch", Variant::FLOAT, 0.5f)); // 12
+		t.params.push_back(NodeType::Param("stripes", Variant::FLOAT, 3.f)); // 13
+
+		t.compile_func = [](CompileContext &ctx) {
+			Ref<ZN_FastNoiseLite> noise = ctx.get_param(0);
+			if (noise.is_null()) {
+				ctx.make_error(
+						String(ZN_TTR("{0} instance is null")).format(varray(ZN_FastNoiseLite::get_class_static()))
+				);
+				return;
+			}
+			Params p;
+			p.noise = *noise;
+			ErosionSettings &s = p.settings;
+			s.amplitude = ctx.get_param(1);
+			s.step = ctx.get_param(2);
+			s.depth = ctx.get_param(3);
+			s.size = ctx.get_param(4);
+			s.octaves = ctx.get_param(5);
+			s.gain = ctx.get_param(6);
+			s.lacunarity = ctx.get_param(7);
+			s.slope_lo = ctx.get_param(8);
+			s.slope_hi = ctx.get_param(9);
+			s.strength = ctx.get_param(10);
+			s.seed = ctx.get_param(11);
+			s.branch = ctx.get_param(12);
+			s.stripes = ctx.get_param(13);
+			if (!(s.step > 0.f) || !(s.size > 0.f) || !(s.slope_hi > s.slope_lo) || s.octaves < 0 || s.octaves > 12) {
+				ctx.make_error(String(ZN_TTR("Erosion: step and size must be > 0, slope_hi > slope_lo, octaves 0-12")));
+				return;
+			}
+			ctx.set_params(p);
+		};
+
+		t.process_buffer_func = [](Runtime::ProcessBufferContext &ctx) {
+			ZN_PROFILE_SCOPE_NAMED("NODE_EROSION");
+			const Runtime::Buffer &x = ctx.get_input(0);
+			const Runtime::Buffer &y = ctx.get_input(1);
+			const Runtime::Buffer &z = ctx.get_input(2);
+			Runtime::Buffer &out = ctx.get_output(0);
+			const Params p = ctx.get_params<Params>();
+			for (uint32_t i = 0; i < out.size; ++i) {
+				out.data[i] = erosion_height(*p.noise, p.settings, x.data[i], y.data[i], z.data[i]);
+			}
+		};
+
+		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
+			const Interval x = ctx.get_input(0);
+			const Interval y = ctx.get_input(1);
+			const Interval z = ctx.get_input(2);
+			const Params p = ctx.get_params<Params>();
+			const ErosionSettings &s = p.settings;
+			// base noise range × amplitude, plus every gully octave at full depth either way (|val| ≤ 1)
+			const Interval base = get_fnl_range_3d(*p.noise, x, y, z) * s.amplitude;
+			float gullies = 0.f;
+			float amp = s.depth;
+			for (int o = 0; o < s.octaves; ++o) {
+				gullies += std::abs(amp) * (s.strength > 0.f ? s.strength : 0.f);
+				amp *= s.gain;
+			}
+			ctx.set_output(0, base + Interval(-gullies, gullies));
+		};
 	}
 }
 

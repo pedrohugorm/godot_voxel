@@ -99,6 +99,7 @@ public:
 		NODE_SPOTS_2D,
 		NODE_SPOTS_3D,
 		NODE_SPARSE_MASK, // Starfall: a painted VoxelSparseMask sampled by direction
+		NODE_EROSION, // Starfall: base noise with gully erosion (voxel_erosion.h)
 
 	// Optional features down (to avoid diffs in docs when building both versions)
 	// Keep in mind this enum's values should not be used in persistent context (saves)
