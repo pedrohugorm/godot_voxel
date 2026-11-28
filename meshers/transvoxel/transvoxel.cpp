@@ -397,12 +397,20 @@ void build_regular_mesh(
 
 						const bool present = (reuse_dir & direction_validity_mask) == reuse_dir;
 
+						// The border mask of the cell that owns this edge. When texture indices differ, the vertex
+						// is duplicated here instead of reused; it must still be moved like the owner's copy at
+						// LOD transitions, or the two copies separate and leave a crack (Starfall patch 0005).
+						uint8_t owner_cell_border_mask = cell_border_mask;
+
 						if (present) {
 							const Vector3i cache_pos = pos + dir_to_prev_vec(reuse_dir);
 							const ReuseCell &prev_cell = cache.get_reuse_cell(cache_pos);
 							if (prev_cell.packed_texture_indices == current_reuse_cell.packed_texture_indices) {
 								// Will reuse a previous vertice
 								cell_vertex_indices[vertex_index] = prev_cell.vertices[reuse_vertex_index];
+							} else {
+								owner_cell_border_mask =
+										get_border_mask(cache_pos - min_pos, block_size - Vector3i(1, 1, 1));
 							}
 						}
 
@@ -431,7 +439,7 @@ void build_regular_mesh(
 							Vector3f secondary;
 
 							uint8_t vertex_border_mask = 0;
-							if (cell_border_mask > 0) {
+							if (owner_cell_border_mask > 0) {
 								secondary = get_secondary_position(primaryf, normal, lod_index, block_size);
 								vertex_border_mask =
 										(get_border_mask(p0, block_size_scaled) & get_border_mask(p1, block_size_scaled)
@@ -439,7 +447,7 @@ void build_regular_mesh(
 							}
 
 							cell_vertex_indices[vertex_index] = output.add_vertex(
-									primaryf, normal, cell_border_mask, vertex_border_mask, 0, secondary
+									primaryf, normal, owner_cell_border_mask, vertex_border_mask, 0, secondary
 							);
 
 							material_processor.on_vertex(v0, v1, t1);
