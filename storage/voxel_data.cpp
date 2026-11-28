@@ -710,6 +710,20 @@ void VoxelData::clear_cached_blocks_in_voxel_area(Box3i p_voxel_box) {
 		// Locking map for read because we won't add or remove blocks
 		RWLockRead rlock(lod.map_lock);
 
+		// Starfall: a large box (a brush stroke from orbit is ~100 km) holds billions of block positions at fine LODs,
+		// of which only a few are loaded. Visit whichever is fewer: the box's positions or the loaded blocks.
+		const Vector3i bs = blocks_box.size;
+		const int64_t box_cells = int64_t(bs.x) * int64_t(bs.y) * int64_t(bs.z);
+		if (box_cells > int64_t(lod.map.get_block_count())) {
+			lod.map.for_each_block([&blocks_box](const Vector3i bpos, VoxelDataBlock &block) {
+				if (!blocks_box.contains(bpos) || block.is_edited() || block.is_modified()) {
+					return;
+				}
+				block.clear_voxels();
+			});
+			continue;
+		}
+
 		blocks_box.for_each_cell_zxy([&lod](const Vector3i bpos) {
 			VoxelDataBlock *block = lod.map.get_block(bpos);
 			if (block == nullptr || block->is_edited() || block->is_modified()) {

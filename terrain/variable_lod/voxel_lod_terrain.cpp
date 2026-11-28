@@ -334,6 +334,40 @@ Ref<VoxelGenerator> VoxelLodTerrain::get_generator() const {
 	return _data->get_generator();
 }
 
+void VoxelLodTerrain::set_generator_keep_blocks(Ref<VoxelGenerator> p_generator) {
+	if (p_generator == get_generator()) {
+		return;
+	}
+	_data->set_generator(p_generator);
+	// New dependencies for new tasks. The old ones stay valid: tasks already running finish with the old generator
+	// (their result is still a correct mesh of the old terrain), instead of being dropped and leaving blocks unmeshed.
+	auto meshing = make_shared_instance<MeshingDependency>();
+	meshing->mesher = _mesher;
+	meshing->generator = p_generator;
+	meshing->valid = true;
+	_meshing_dependency = meshing;
+	auto streaming = make_shared_instance<StreamingDependency>();
+	streaming->stream = get_stream();
+	streaming->generator = p_generator;
+	streaming->valid = true;
+	_streaming_dependency = streaming;
+}
+
+void VoxelLodTerrain::_b_regenerate_area(AABB aabb) {
+	const Box3i box(math::floor_to_int(aabb.position), math::ceil_to_int(aabb.size));
+	post_edit_modifiers(box);
+}
+
+PackedInt32Array VoxelLodTerrain::_b_take_applied_mesh_blocks() {
+	PackedInt32Array a;
+	a.resize(_applied_mesh_blocks.size());
+	for (unsigned int i = 0; i < _applied_mesh_blocks.size(); ++i) {
+		a.set(i, _applied_mesh_blocks[i]);
+	}
+	_applied_mesh_blocks.clear();
+	return a;
+}
+
 void VoxelLodTerrain::_on_gi_mode_changed() {
 	const GeometryInstance3D::GIMode gi_mode = get_gi_mode();
 	for (unsigned int lod_index = 0; lod_index < _update_data->state.lods.size(); ++lod_index) {
@@ -1855,6 +1889,14 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 		}
 
 		VoxelLodTerrainUpdateData::MeshBlockState &mesh_block_state = mesh_block_state_it->second;
+
+		// Starfall: which blocks got a new mesh (take_applied_mesh_blocks), bounded
+		if (_applied_mesh_blocks.size() < 4 * 200000) {
+			_applied_mesh_blocks.push_back(ob.lod);
+			_applied_mesh_blocks.push_back(ob.position.x);
+			_applied_mesh_blocks.push_back(ob.position.y);
+			_applied_mesh_blocks.push_back(ob.position.z);
+		}
 
 		transition_mask = mesh_block_state.transition_mask;
 
@@ -3850,6 +3892,9 @@ void VoxelLodTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("save_modified_blocks"), &Self::_b_save_modified_blocks);
 
 	ClassDB::bind_method(D_METHOD("is_area_meshed", "area_in_voxels", "lod_index"), &Self::_b_is_area_meshed);
+	ClassDB::bind_method(D_METHOD("set_generator_keep_blocks", "generator"), &Self::set_generator_keep_blocks);
+	ClassDB::bind_method(D_METHOD("regenerate_area", "area_in_voxels"), &Self::_b_regenerate_area);
+	ClassDB::bind_method(D_METHOD("take_applied_mesh_blocks"), &Self::_b_take_applied_mesh_blocks);
 
 	// Normalmaps
 

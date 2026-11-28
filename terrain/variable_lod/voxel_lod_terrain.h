@@ -46,6 +46,9 @@ public:
 
 	Ref<VoxelGenerator> get_generator() const override;
 	void set_generator(Ref<VoxelGenerator> p_stream) override;
+	// Starfall: swaps the generator without resetting loaded blocks (set_generator reloads the whole terrain).
+	// Loaded blocks keep the old generator's result until regenerate_area() covers them.
+	void set_generator_keep_blocks(Ref<VoxelGenerator> p_generator);
 
 	Ref<VoxelMesher> get_mesher() const override;
 	void set_mesher(Ref<VoxelMesher> p_mesher) override;
@@ -361,6 +364,12 @@ private:
 	int /*Error*/ _b_debug_dump_as_scene(String fpath, bool include_instancer) const;
 
 	bool _b_is_area_meshed(AABB aabb, int lod_index) const;
+	// Starfall: drop cached generated blocks in a voxel area and remesh it at every LOD from the generator (edited
+	// blocks keep their data). Old meshes stay until the new ones are ready.
+	void _b_regenerate_area(AABB aabb);
+	// Starfall (tests): [lod, x, y, z] of every mesh block that received a mesh since the last call, then cleared.
+	PackedInt32Array _b_take_applied_mesh_blocks();
+	StdVector<int32_t> _applied_mesh_blocks;
 
 	Dictionary _b_get_statistics() const;
 

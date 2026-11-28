@@ -584,6 +584,22 @@ void process_changed_generated_areas(
 
 			RWLockRead rlock(lod.mesh_map_state.map_lock);
 
+			// Starfall: a large area (a brush stroke from orbit) holds billions of block positions at fine LODs, of
+			// which only a few are loaded. Visit whichever is fewer: the box's positions or the loaded blocks.
+			const Vector3i bs = bbox.size;
+			const int64_t box_cells = int64_t(bs.x) * int64_t(bs.y) * int64_t(bs.z);
+			if (box_cells > int64_t(lod.mesh_map_state.map.size())) {
+				for (auto it = lod.mesh_map_state.map.begin(); it != lod.mesh_map_state.map.end(); ++it) {
+					if (!bbox.contains(it->first)) {
+						continue;
+					}
+					VoxelLodTerrainUpdateTask::schedule_mesh_update(
+							it->second, it->first, lod.mesh_blocks_pending_update, it->second.mesh_viewers.get() > 0
+					);
+				}
+				continue;
+			}
+
 			bbox.for_each_cell_zxy([&lod](const Vector3i bpos) {
 				auto block_it = lod.mesh_map_state.map.find(bpos);
 				if (block_it != lod.mesh_map_state.map.end()) {
