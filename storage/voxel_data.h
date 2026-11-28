@@ -163,7 +163,8 @@ public:
 	// It will block if other threads are accessing the same data.
 	// When streaming is enabled, non-loaded areas will not be touched.
 	// WARNING: this does not check if the area is editable.
-	void pre_generate_box(Box3i voxel_box);
+	// max_lods: how many LODs from 0 to generate (0 = all). Starfall patch 0007.
+	void pre_generate_box(Box3i voxel_box, unsigned int max_lods = 0);
 
 	// Clears voxel data from blocks that are pure results of generators and modifiers.
 	// WARNING: this does not check if the area is editable.

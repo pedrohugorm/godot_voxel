@@ -679,10 +679,10 @@ void VoxelData::pre_generate_box(
 	}
 }
 
-void VoxelData::pre_generate_box(Box3i voxel_box) {
+void VoxelData::pre_generate_box(Box3i voxel_box, unsigned int max_lods) {
 	const unsigned int data_block_size = get_block_size();
 	const bool streaming = is_streaming_enabled();
-	const unsigned int lod_count = get_lod_count();
+	const unsigned int lod_count = max_lods == 0 ? get_lod_count() : MIN(max_lods, get_lod_count());
 	pre_generate_box(
 			voxel_box,
 			to_span(_lods),

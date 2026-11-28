@@ -252,7 +252,10 @@ void VoxelToolLodTerrain::paste(Vector3i pos, const VoxelBuffer &src, uint8_t ch
 
 	VoxelData &data = _terrain->get_storage();
 
-	data.pre_generate_box(box);
+	// Starfall patch 0007: a paste writes LOD 0 only. Coarser LODs are refreshed from it by the terrain's LOD update,
+	// which generates any parent data it lacks on the update thread; generating every LOD here on the calling thread
+	// cost ~17 ms per first paste in an area on a 16-LOD planet (a dropped frame).
+	data.pre_generate_box(box, 1);
 	data.paste(pos, src, channels_mask, false, true);
 
 	_post_edit(box);
