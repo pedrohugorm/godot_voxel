@@ -920,8 +920,19 @@ void unview_mesh_box(
 				}
 
 				if (mesh_block.update_list_index != -1) {
-					unordered_remove(lod.mesh_blocks_pending_update, mesh_block.update_list_index);
+					const unsigned int removed_index = mesh_block.update_list_index;
+					unordered_remove(lod.mesh_blocks_pending_update, removed_index);
 					mesh_block.update_list_index = -1;
+					// Starfall: unordered_remove moved the last entry into the hole; its block must learn its new
+					// index, or a later removal drops the wrong entry (leaving one for an unloaded block: assertion
+					// in send_mesh_requests) and schedule_mesh_load writes through a stale index (crash).
+					if (removed_index < lod.mesh_blocks_pending_update.size()) {
+						const Vector3i moved_pos = lod.mesh_blocks_pending_update[removed_index].position;
+						auto moved_it = lod.mesh_map_state.map.find(moved_pos);
+						if (moved_it != lod.mesh_map_state.map.end()) {
+							moved_it->second.update_list_index = removed_index;
+						}
+					}
 				}
 
 				// TODO What if a viewer causes unload, then another one updates afterward and would have kept the mesh
