@@ -3,6 +3,7 @@
 #include "../../../util/profiling.h"
 #include "../image_range_grid.h"
 #include "../node_type_db.h"
+#include "../voxel_sparse_mask.h"
 
 namespace zylann::voxel::pg {
 
@@ -283,6 +284,53 @@ void register_image_nodes(Span<NodeType> types) {
 			ctx.set_output(
 					0, sdf_sphere_heightmap(x, y, z, p.radius, p.factor, p.image_range_grid, p.norm_x, p.norm_y)
 			);
+		};
+	}
+	{
+		// Starfall: a painted mask on a cube-sphere (SparseMaskData), sampled at the direction of (x, y, z)
+		struct Params {
+			const SparseMaskData *mask;
+		};
+		NodeType &t = types[VoxelGraphFunction::NODE_SPARSE_MASK];
+		t.name = "SparseMask";
+		t.category = CATEGORY_GENERATE;
+		t.inputs.push_back(NodeType::Port("x", 0.f, VoxelGraphFunction::AUTO_CONNECT_X));
+		t.inputs.push_back(NodeType::Port("y", 0.f, VoxelGraphFunction::AUTO_CONNECT_Y));
+		t.inputs.push_back(NodeType::Port("z", 0.f, VoxelGraphFunction::AUTO_CONNECT_Z));
+		t.outputs.push_back(NodeType::Port("out"));
+		t.params.push_back(NodeType::Param("tiles", Image::get_class_static(), nullptr));
+		t.compile_func = [](CompileContext &ctx) {
+			Ref<Image> image = ctx.get_param(0);
+			if (image.is_null() || image->get_format() != Image::FORMAT_L8 ||
+				image->get_width() != SparseMaskData::ENTRY) {
+				ctx.make_error(String(ZN_TTR("SparseMask: tiles must be an L8 image, one tile entry per row")));
+				return;
+			}
+			const PackedByteArray bytes = image->get_data();
+			SparseMaskData *mask = ZN_NEW(SparseMaskData);
+			if (!mask->load(bytes.ptr(), image->get_height())) {
+				ZN_DELETE(mask);
+				ctx.make_error(String(ZN_TTR("SparseMask: malformed tiles")));
+				return;
+			}
+			Params p;
+			p.mask = mask;
+			ctx.set_params(p);
+			ctx.add_delete_cleanup(mask);
+		};
+		t.process_buffer_func = [](Runtime::ProcessBufferContext &ctx) {
+			ZN_PROFILE_SCOPE_NAMED("NODE_SPARSE_MASK");
+			const Runtime::Buffer &x = ctx.get_input(0);
+			const Runtime::Buffer &y = ctx.get_input(1);
+			const Runtime::Buffer &z = ctx.get_input(2);
+			Runtime::Buffer &out = ctx.get_output(0);
+			const Params p = ctx.get_params<Params>();
+			for (uint32_t i = 0; i < out.size; ++i) {
+				out.data[i] = p.mask->sample(x.data[i], y.data[i], z.data[i]);
+			}
+		};
+		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
+			ctx.set_output(0, math::Interval(0.f, 1.f));
 		};
 	}
 }
