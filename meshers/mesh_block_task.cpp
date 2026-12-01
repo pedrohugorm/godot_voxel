@@ -661,10 +661,16 @@ TaskPriority MeshBlockTask::get_priority() {
 }
 
 bool MeshBlockTask::is_cancelled() {
+	// The terrain was freed or its mesher or generator replaced: apply_result drops the mesh either way. Checked
+	// before the cancellation token, which a freed terrain never cancels: at exit every queued mesh task ran in full
+	// before the engine could quit (as LoadBlockDataTask checks its dependency first).
+	if (!meshing_dependency->valid) {
+		return true;
+	}
 	if (cancellation_token.is_valid()) {
 		return cancellation_token.is_cancelled();
 	}
-	return !meshing_dependency->valid || _too_far;
+	return _too_far;
 }
 
 void MeshBlockTask::apply_result() {

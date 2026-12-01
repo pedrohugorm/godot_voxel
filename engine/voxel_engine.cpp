@@ -147,6 +147,14 @@ void VoxelEngine::try_initialize_gpu_features() {
 }
 
 void VoxelEngine::wait_and_clear_all_tasks(bool warn) {
+	// Called when the last volume goes or the engine is destroyed (the game quits): nobody can receive a mesh or a
+	// generated block any more, so the queued ones are dropped unrun. Running them all first held the game's exit for
+	// half a minute after an editing session (thousands of queued MeshBlock tasks from regenerated areas, their
+	// terrains still alive as orphans). Saves and loads still run: they write edits to disk.
+	_general_thread_pool.drop_queued_tasks([](const zylann::IThreadedTask &task) {
+		const char *name = task.get_debug_name();
+		return name != nullptr && (strcmp(name, "MeshBlock") == 0 || strcmp(name, "GenerateBlock") == 0);
+	});
 	_general_thread_pool.wait_for_all_tasks();
 
 	_general_thread_pool.dequeue_completed_tasks([warn](zylann::IThreadedTask *task) {

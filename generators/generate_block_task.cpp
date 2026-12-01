@@ -192,8 +192,11 @@ TaskPriority GenerateBlockTask::get_priority() {
 }
 
 bool GenerateBlockTask::is_cancelled() {
+	// The terrain was freed or its generator swapped: apply_result drops this task's result either way, so don't
+	// generate it (as LoadBlockDataTask and MeshBlockTask already do). Running it held the editor's workers after
+	// every revision and the engine's exit after a session of edits.
 	if (_stream_dependency->valid == false) {
-		return false;
+		return true;
 	}
 	if (_cancellation_token.is_valid()) {
 		return _cancellation_token.is_cancelled();

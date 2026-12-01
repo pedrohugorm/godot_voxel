@@ -68,6 +68,11 @@ public:
 	// Schedules multiple tasks at once. Involves less internal locking.
 	void enqueue(Span<IThreadedTask *> new_tasks, bool serial);
 
+	// Takes the queued (not yet running) tasks `should_drop` accepts out of the queue, unrun, into the completed list
+	// (whoever dequeues completed tasks frees them). For shutdown: tasks whose results nobody can receive any more.
+	// Returns how many were dropped.
+	unsigned int drop_queued_tasks(bool (*should_drop)(const IThreadedTask &task));
+
 	template <typename F>
 	void dequeue_completed_tasks(F f) {
 		ZN_PROFILE_SCOPE();

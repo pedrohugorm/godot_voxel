@@ -405,6 +405,40 @@ void ThreadedTaskRunner::thread_func(ThreadData &data) {
 	data.debug_state = STATE_STOPPED;
 }
 
+unsigned int ThreadedTaskRunner::drop_queued_tasks(bool (*should_drop)(const IThreadedTask &task)) {
+	StdVector<IThreadedTask *> dropped;
+	{
+		MutexLock lock(_staged_tasks_mutex);
+		for (unsigned int i = 0; i < _staged_tasks.size();) {
+			if (should_drop(*_staged_tasks[i].task)) {
+				dropped.push_back(_staged_tasks[i].task);
+				_staged_tasks[i] = _staged_tasks.back();
+				_staged_tasks.pop_back();
+				continue;
+			}
+			++i;
+		}
+	}
+	{
+		MutexLock lock(_tasks_mutex);
+		for (unsigned int i = 0; i < _tasks.size();) {
+			if (should_drop(*_tasks[i].task)) {
+				dropped.push_back(_tasks[i].task);
+				_tasks[i] = _tasks.back();
+				_tasks.pop_back();
+				continue;
+			}
+			++i;
+		}
+	}
+	if (dropped.size() > 0) {
+		MutexLock lock(_completed_tasks_mutex);
+		append_array(_completed_tasks, dropped);
+		_debug_completed_tasks += dropped.size();
+	}
+	return dropped.size();
+}
+
 void ThreadedTaskRunner::wait_for_all_tasks() {
 	const uint32_t suspicious_delay_msec = 10'000;
 
