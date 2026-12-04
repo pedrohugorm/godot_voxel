@@ -857,16 +857,31 @@ void VoxelData::update_lods(Span<const Vector3i> modified_lod0_blocks, StdVector
 
 		StdVector<Vector3i> &blocks_pending_lodding_lod0 = tls_blocks_to_process_per_lod[0];
 
-		for (const Vector3i data_block_pos : blocks_pending_lodding_lod0) {
+		// Starfall patch 0020: the list was recorded when the edits were made (`mark_area_modified`, main thread),
+		// but the update task can unload a data block between the edit and this flush (its viewers moved away in
+		// the same update that consumed the previous edits). Stock only skipped such a block here and left it in
+		// the list, so the downscale to LOD 1 below found no source block and asserted (`src_block != nullptr`).
+		// Keep only the blocks still loaded with voxels: there is nothing left to downscale from an unloaded one. Its
+		// edit was saved with it when it unloaded (BeforeUnloadSaveAction) and loads back with it; only the coarser
+		// LODs miss this edit, as they do for an edit made where LOD 0 is not loaded.
+		unsigned int kept_count = 0;
+		for (unsigned int i = 0; i < blocks_pending_lodding_lod0.size(); ++i) {
+			const Vector3i data_block_pos = blocks_pending_lodding_lod0[i];
 			VoxelDataBlock *data_block = data_lod0.map.get_block(data_block_pos);
-			ERR_CONTINUE(data_block == nullptr);
+			if (data_block == nullptr || !data_block->has_voxels()) {
+				ZN_PRINT_VERBOSE(format("Edited block {} unloaded before its LODs were updated", data_block_pos));
+				continue;
+			}
 			// TODO Threading: this is set without spatial lock, so in theory another thread can also change this!
 			data_block->set_needs_lodding(false);
+			blocks_pending_lodding_lod0[kept_count] = data_block_pos;
+			++kept_count;
 
 			if (out_updated_blocks != nullptr) {
 				out_updated_blocks->push_back(BlockLocation{ data_block_pos, 0 });
 			}
 		}
+		blocks_pending_lodding_lod0.resize(kept_count);
 	}
 
 	const int half_bs = data_block_size >> 1;
