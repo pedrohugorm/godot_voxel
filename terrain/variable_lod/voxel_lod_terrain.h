@@ -160,6 +160,9 @@ public:
 	bool get_threaded_collision_shapes() const;
 	// Starfall: shapes built on the main thread and the time spent, and those built by mesh tasks (all terrains).
 	Dictionary get_collision_build_stats() const;
+	// Starfall (#72): blocks shown by apply_mesh_update and where the main thread's terrain time went, per step;
+	// whether each mesh came built from the mesh task (worker) or was built here.
+	Dictionary get_mesh_apply_stats() const;
 
 	void set_collision_update_delay(int delay_msec);
 	int get_collision_update_delay() const;
@@ -425,6 +428,25 @@ private:
 	uint64_t _main_thread_collision_build_usec = 0;
 	uint64_t _main_thread_collision_apply_usec = 0;
 	uint64_t _collision_shapes_attached = 0;
+	// Starfall (#72): where the main thread's terrain time goes (get_mesh_apply_stats)
+	struct MeshApplyStats {
+		uint64_t applies = 0;
+		uint64_t apply_usec = 0;
+		uint64_t meshes_from_worker = 0;
+		uint64_t meshes_built_main = 0;
+		uint64_t mesh_build_usec = 0;
+		uint64_t surface_material_usec = 0;
+		uint64_t new_blocks = 0;
+		uint64_t new_block_usec = 0;
+		uint64_t shader_material_usec = 0;
+		uint64_t set_mesh_usec = 0;
+		uint64_t transition_mesh_usec = 0;
+		uint64_t process_usec = 0;
+		uint64_t update_tasks_usec = 0;
+		uint64_t fading_usec = 0;
+		uint64_t deferred_collision_usec = 0;
+	};
+	MeshApplyStats _mesh_apply_stats;
 	FixedArray<StdVector<Vector3i>, constants::MAX_LOD> _deferred_collision_updates_per_lod;
 
 	float _lod_fade_duration = 0.f;

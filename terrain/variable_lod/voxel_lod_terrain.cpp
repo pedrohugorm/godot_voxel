@@ -57,6 +57,16 @@ namespace zylann::voxel {
 
 namespace {
 
+// Starfall (#72): adds the scope's main-thread time to a mesh apply counter
+struct StatUsec {
+	uint64_t &total;
+	const uint64_t start;
+	explicit StatUsec(uint64_t &p_total) : total(p_total), start(Time::get_singleton()->get_ticks_usec()) {}
+	~StatUsec() {
+		total += Time::get_singleton()->get_ticks_usec() - start;
+	}
+};
+
 void remove_shader_material_from_block(VoxelMeshBlockVLT &block, ShaderMaterialPoolVLT &shader_material_pool) {
 	ZN_PROFILE_SCOPE();
 	// Recycle material
@@ -1015,6 +1025,29 @@ Dictionary VoxelLodTerrain::get_collision_build_stats() const {
 	return d;
 }
 
+Dictionary VoxelLodTerrain::get_mesh_apply_stats() const {
+	const MeshApplyStats &s = _mesh_apply_stats;
+	Dictionary d;
+	d["applies"] = static_cast<int64_t>(s.applies);
+	d["apply_usec"] = static_cast<int64_t>(s.apply_usec);
+	d["meshes_from_worker"] = static_cast<int64_t>(s.meshes_from_worker);
+	d["meshes_built_main"] = static_cast<int64_t>(s.meshes_built_main);
+	d["mesh_build_usec"] = static_cast<int64_t>(s.mesh_build_usec);
+	d["surface_material_usec"] = static_cast<int64_t>(s.surface_material_usec);
+	d["new_blocks"] = static_cast<int64_t>(s.new_blocks);
+	d["new_block_usec"] = static_cast<int64_t>(s.new_block_usec);
+	d["shader_material_usec"] = static_cast<int64_t>(s.shader_material_usec);
+	d["set_mesh_usec"] = static_cast<int64_t>(s.set_mesh_usec);
+	d["transition_mesh_usec"] = static_cast<int64_t>(s.transition_mesh_usec);
+	d["collision_usec"] = static_cast<int64_t>(_main_thread_collision_apply_usec);
+	d["process_usec"] = static_cast<int64_t>(s.process_usec);
+	d["update_tasks_usec"] = static_cast<int64_t>(s.update_tasks_usec);
+	d["fading_usec"] = static_cast<int64_t>(s.fading_usec);
+	d["deferred_collision_usec"] = static_cast<int64_t>(s.deferred_collision_usec);
+	d["threaded_graphics"] = VoxelEngine::get_singleton().is_threaded_graphics_resource_building_enabled();
+	return d;
+}
+
 int VoxelLodTerrain::get_collision_lod_count() const {
 	return _collision_lod_count;
 }
@@ -1286,8 +1319,13 @@ void VoxelLodTerrain::process(float delta) {
 	// It should only happen on first load, though.
 	// process_block_loading_responses();
 
+	StatUsec process_timer(_mesh_apply_stats.process_usec);
+
 	// TODO This could go into time spread tasks too
-	process_deferred_collision_updates(VoxelEngine::get_singleton().get_main_thread_time_budget_usec());
+	{
+		StatUsec t(_mesh_apply_stats.deferred_collision_usec);
+		process_deferred_collision_updates(VoxelEngine::get_singleton().get_main_thread_time_budget_usec());
+	}
 
 #ifdef TOOLS_ENABLED
 	if (debug_is_draw_enabled() && is_visible_in_tree()) {
@@ -1298,7 +1336,10 @@ void VoxelLodTerrain::process(float delta) {
 	if (_update_data->task_is_complete) {
 		ZN_PROFILE_SCOPE();
 
-		apply_main_thread_update_tasks();
+		{
+			StatUsec t(_mesh_apply_stats.update_tasks_usec);
+			apply_main_thread_update_tasks();
+		}
 
 		// Get viewer location in voxel space
 		const Vector3 viewer_pos = get_local_viewer_pos();
@@ -1342,7 +1383,10 @@ void VoxelLodTerrain::process(float delta) {
 	}
 
 	// Do it after we change mesh block states so materials are updated
-	process_fading_blocks(delta);
+	{
+		StatUsec fading_timer(_mesh_apply_stats.fading_usec);
+		process_fading_blocks(delta);
+	}
 }
 
 void VoxelLodTerrain::apply_main_thread_update_tasks() {
@@ -1867,6 +1911,8 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 	// Setting up mesh instances might not be well threaded?
 	// Building collision shapes in threads efficiently is not supported.
 	ZN_PROFILE_SCOPE();
+	StatUsec apply_timer(_mesh_apply_stats.apply_usec);
+	++_mesh_apply_stats.applies;
 
 	// TODO This spams in the editor upon opening a project, when more than one scene was open with a terrain.
 	// I suspect this is because one scene opens, then another opens and takes precedence. This causes the first scene
@@ -1972,12 +2018,15 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 		StdVector<uint16_t> material_indices;
 		if (ob.has_mesh_resource) {
 			// The mesh was already built as part of the threaded task
+			++_mesh_apply_stats.meshes_from_worker;
 			mesh = ob.mesh;
 			shadow_occluder_mesh = ob.shadow_occluder_mesh;
 			// It can be empty
 			material_indices = std::move(ob.mesh_material_indices);
 		} else {
 			// Can't build meshes in threads, do it here
+			++_mesh_apply_stats.meshes_built_main;
+			StatUsec t(_mesh_apply_stats.mesh_build_usec);
 			mesh = build_mesh(
 					to_span_const(ob.surfaces.surfaces),
 					mesh_data.primitive_type,
@@ -1987,6 +2036,7 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 			shadow_occluder_mesh = build_mesh(ob.surfaces.shadow_occluder);
 		}
 		if (mesh.is_valid()) {
+			StatUsec t(_mesh_apply_stats.surface_material_usec);
 			const unsigned int surface_count = mesh->get_surface_count();
 			for (unsigned int surface_index = 0; surface_index < surface_count; ++surface_index) {
 				const unsigned int material_index = material_indices[surface_index];
@@ -2020,6 +2070,8 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 
 	if (block == nullptr) {
 		// Create new block
+		++_mesh_apply_stats.new_blocks;
+		StatUsec t(_mesh_apply_stats.new_block_usec);
 		block = ZN_NEW(VoxelMeshBlockVLT(ob.position, get_mesh_block_size(), ob.lod));
 		mesh_map.set_block(ob.position, block);
 
@@ -2074,6 +2126,7 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 			// set_mesh_block_active(*block, false);
 			block->set_parent_visible(is_visible());
 
+			StatUsec sm_timer(_mesh_apply_stats.shader_material_usec);
 			if (_shader_material_pool.get_template().is_valid() && block->get_shader_material().is_null()) {
 				ZN_PROFILE_SCOPE_NAMED("Add ShaderMaterial");
 
@@ -2109,6 +2162,7 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 				: RenderingServerEnums::SHADOW_CASTING_SETTING_SHADOWS_ONLY;
 #endif
 
+		StatUsec set_mesh_timer(_mesh_apply_stats.set_mesh_usec);
 		block->set_mesh(
 				mesh,
 				get_gi_mode(),
@@ -2139,6 +2193,7 @@ void VoxelLodTerrain::apply_mesh_update(VoxelEngine::BlockMeshOutput &ob) {
 		// still take 5x more time than building ALL rendering meshes but that's a different issue).
 		// Therefore I recommend combining them with the main mesh. This code might not do anything now.
 		ZN_PROFILE_SCOPE_NAMED("Transition meshes");
+		StatUsec t(_mesh_apply_stats.transition_mesh_usec);
 
 		for (unsigned int dir = 0; dir < mesh_data.transition_surfaces.size(); ++dir) {
 			Ref<ArrayMesh> transition_mesh = build_mesh(
@@ -3960,6 +4015,7 @@ void VoxelLodTerrain::_bind_methods() {
 	);
 	ClassDB::bind_method(D_METHOD("get_threaded_collision_shapes"), &Self::get_threaded_collision_shapes);
 	ClassDB::bind_method(D_METHOD("get_collision_build_stats"), &Self::get_collision_build_stats);
+	ClassDB::bind_method(D_METHOD("get_mesh_apply_stats"), &Self::get_mesh_apply_stats);
 	ClassDB::bind_method(D_METHOD("regenerate_area", "area_in_voxels"), &Self::_b_regenerate_area);
 	ClassDB::bind_method(D_METHOD("take_applied_mesh_blocks"), &Self::_b_take_applied_mesh_blocks);
 
