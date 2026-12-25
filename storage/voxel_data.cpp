@@ -789,6 +789,23 @@ bool VoxelData::try_set_block(Vector3i block_position, const VoxelDataBlock &blo
 	return inserted;
 }
 
+bool VoxelData::set_loaded_block_voxels(
+		Vector3i block_position,
+		unsigned int lod_index,
+		std::shared_ptr<VoxelBuffer> voxels
+) {
+	Lod &lod = _lods[lod_index];
+	SpatialLock3D::Write swlock(lod.spatial_lock, BoxBounds3i::from_position(block_position));
+	RWLockRead rlock(lod.map_lock);
+	VoxelDataBlock *block = lod.map.get_block(block_position);
+	if (block == nullptr) {
+		return false;
+	}
+	block->set_voxels(voxels);
+	block->set_edited(true);
+	return true;
+}
+
 bool VoxelData::has_block(Vector3i bpos, unsigned int lod_index) const {
 	const Lod &data_lod = _lods[lod_index];
 	RWLockRead rlock(data_lod.map_lock);

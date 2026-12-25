@@ -183,6 +183,9 @@ public:
 	// If the block already exists, returns false. Otherwise, returns true.
 	bool try_set_block(Vector3i block_position, const VoxelDataBlock &block);
 
+	// Starfall patch 0055: replaces the voxels of a block that is loaded, as an edit's (false: it isn't loaded).
+	bool set_loaded_block_voxels(Vector3i block_position, unsigned int lod_index, std::shared_ptr<VoxelBuffer> voxels);
+
 	// Sets all the data of a block.
 	// If the block doesn't exist, it is added and the function returns true.
 	// If the block already exists, `action_when_exists` is called and the function returns false.

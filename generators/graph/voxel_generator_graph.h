@@ -162,6 +162,35 @@ private:
 	void _on_subresource_changed();
 	float _b_generate_single(Vector3 pos);
 	Vector2 _b_debug_analyze_range(Vector3 min_pos, Vector3 max_pos) const;
+
+	// Starfall: many points of a sphere-like ground at once, for height tiles (docs/planet-height-tiles.md). Arrays are
+	// the caller's, given as addresses: `dirs` three doubles a point (unit), `radii` one double, both `width` × `height`
+	// in rows. Points are worked in squares of `block`, each with the operations its area needs alone. Any thread.
+	// solve_radii moves every radius to the surface along its direction, from the guess it holds; returns the points
+	// evaluated in all, or -1. evaluate_at reads the SDF and the single texture index there (either address may be 0).
+	// Both leave out gullies narrower than `finest` metres (0: none), which points further apart can't hold.
+	int64_t _b_solve_radii(
+			int64_t p_dirs,
+			int64_t p_radii,
+			int width,
+			int height,
+			int block,
+			float spread,
+			float tolerance,
+			int max_steps,
+			float finest
+	);
+	bool _b_evaluate_at(
+			int64_t p_dirs,
+			int64_t p_radii,
+			int width,
+			int height,
+			int block,
+			int64_t p_out_sdf,
+			int64_t p_out_texture,
+			float finest
+	);
+
 	Dictionary _b_compile();
 	float _b_debug_measure_microseconds_per_voxel(bool singular);
 #ifdef TOOLS_ENABLED

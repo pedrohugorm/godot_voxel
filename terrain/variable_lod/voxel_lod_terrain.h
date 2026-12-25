@@ -376,6 +376,9 @@ private:
 	// Starfall: drop cached generated blocks in a voxel area and remesh it at every LOD from the generator (edited
 	// blocks keep their data). Old meshes stay until the new ones are ready.
 	void _b_regenerate_area(AABB aabb);
+	// Starfall patch 0055: gives a loaded data block of any LOD these voxels (an edit made where LOD 0 is not loaded, so
+	// nothing cascades it) and remeshes what shows it. 1: done; 2: the block is loading, ask again; 0: not loaded.
+	int _b_set_lod_block(Ref<godot::VoxelBuffer> buffer, Vector3i block_position, int lod_index);
 	// Starfall (tests): [lod, x, y, z] of every mesh block that received a mesh since the last call, then cleared.
 	PackedInt32Array _b_take_applied_mesh_blocks();
 	StdVector<int32_t> _applied_mesh_blocks;

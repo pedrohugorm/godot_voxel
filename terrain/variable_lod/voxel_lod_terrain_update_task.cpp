@@ -1009,16 +1009,18 @@ void VoxelLodTerrainUpdateTask::run(ThreadedTaskContext &ctx) {
 					apply_block_data_requests_as_empty(to_span(data_blocks_to_load), data, state, settings);
 
 				} else if (stream.is_valid() && !settings.cache_generated_blocks) {
-					// Starfall patch 0006: with a stream and no generated-block cache, only LOD 0 blocks can hold
-					// saved edits; coarser blocks take the no-stream path (empty, meshed from the generator) instead
+					// Starfall patch 0006, 0055: with a stream and no generated-block cache, only the blocks of the
+					// first LODs (STREAMED_EDIT_LODS) can hold saved edits; coarser blocks take the no-stream path (empty, meshed from the generator) instead
 					// of an IO round trip each and a main-thread apply. Measured on a planet descent: 66 dropped
 					// frames with every LOD going through the stream, 1 without a stream.
+					// LODs 1 and 2 since the terrain ends a few hundred metres out: a dig shows as far as they do.
+					static constexpr unsigned int STREAMED_EDIT_LODS = 3;
 					static thread_local StdVector<VoxelLodTerrainUpdateData::BlockToLoad> tls_lod0;
 					static thread_local StdVector<VoxelLodTerrainUpdateData::BlockToLoad> tls_coarse;
 					tls_lod0.clear();
 					tls_coarse.clear();
 					for (const VoxelLodTerrainUpdateData::BlockToLoad &btl : data_blocks_to_load) {
-						(btl.loc.lod == 0 ? tls_lod0 : tls_coarse).push_back(btl);
+						(btl.loc.lod < STREAMED_EDIT_LODS ? tls_lod0 : tls_coarse).push_back(btl);
 					}
 					apply_block_data_requests_as_empty(to_span(tls_coarse), data, state, settings);
 					send_block_data_requests(

@@ -6,6 +6,7 @@
 #include "../../../util/profiling.h"
 #include "../node_type_db.h"
 #include "../voxel_erosion.h"
+#include "../voxel_gullies.h"
 
 #ifdef VOXEL_ENABLE_FAST_NOISE_2
 #include "../../../util/noise/fast_noise_2.h"
@@ -1038,6 +1039,126 @@ void register_noise_nodes(Span<NodeType> types) {
 			float amp = s.depth;
 			for (int o = 0; o < s.octaves; ++o) {
 				gullies += std::abs(amp) * (s.strength > 0.f ? s.strength : 0.f);
+				amp *= s.gain;
+			}
+			ctx.set_output(0, base + Interval(-gullies, gullies));
+		};
+	}
+	{
+		// Starfall: base noise with branching gullies (voxel_gullies.h), in metres
+		struct Params {
+			const ZN_FastNoiseLite *noise;
+			GulliesSettings settings;
+		};
+		NodeType &t = types[VoxelGraphFunction::NODE_GULLIES];
+		t.name = "Gullies";
+		t.category = CATEGORY_GENERATE;
+		t.inputs.push_back(NodeType::Port("x", 0.f, VoxelGraphFunction::AUTO_CONNECT_X));
+		t.inputs.push_back(NodeType::Port("y", 0.f, VoxelGraphFunction::AUTO_CONNECT_Y));
+		t.inputs.push_back(NodeType::Port("z", 0.f, VoxelGraphFunction::AUTO_CONNECT_Z));
+		t.outputs.push_back(NodeType::Port("out"));
+		t.params.push_back(
+				NodeType::Param("noise", ZN_FastNoiseLite::get_class_static(), &create_resource_to_variant<ZN_FastNoiseLite>)
+		);
+		t.params.push_back(NodeType::Param("amplitude", Variant::FLOAT, 1000.f)); // 1
+		t.params.push_back(NodeType::Param("step", Variant::FLOAT, 100.f)); // 2
+		t.params.push_back(NodeType::Param("depth", Variant::FLOAT, 150.f)); // 3
+		t.params.push_back(NodeType::Param("size", Variant::FLOAT, 2400.f)); // 4
+		t.params.push_back(NodeType::Param("stripes", Variant::FLOAT, 1.3f)); // 5
+		t.params.push_back(NodeType::Param("octaves", Variant::INT, 8)); // 6
+		t.params.push_back(NodeType::Param("gain", Variant::FLOAT, 0.5f)); // 7
+		t.params.push_back(NodeType::Param("lacunarity", Variant::FLOAT, 2.f)); // 8
+		t.params.push_back(NodeType::Param("slope", Variant::FLOAT, 0.35f)); // 9
+		t.params.push_back(NodeType::Param("follow", Variant::FLOAT, 0.6f)); // 10
+		t.params.push_back(NodeType::Param("detail", Variant::FLOAT, 2.f)); // 11
+		t.params.push_back(NodeType::Param("weight", Variant::FLOAT, 0.8f)); // 12
+		t.params.push_back(NodeType::Param("valley", Variant::FLOAT, -0.6f)); // 13
+		t.params.push_back(NodeType::Param("peak", Variant::FLOAT, 0.7f)); // 14
+		t.params.push_back(NodeType::Param("round_ridges", Variant::FLOAT, 0.05f)); // 15
+		t.params.push_back(NodeType::Param("round_creases", Variant::FLOAT, 0.02f)); // 16
+		t.params.push_back(NodeType::Param("seed", Variant::INT, 0)); // 17
+
+		t.compile_func = [](CompileContext &ctx) {
+			Ref<ZN_FastNoiseLite> noise = ctx.get_param(0);
+			if (noise.is_null()) {
+				ctx.make_error(
+						String(ZN_TTR("{0} instance is null")).format(varray(ZN_FastNoiseLite::get_class_static()))
+				);
+				return;
+			}
+			Params p;
+			p.noise = *noise;
+			GulliesSettings &s = p.settings;
+			s.amplitude = ctx.get_param(1);
+			s.step = ctx.get_param(2);
+			s.depth = ctx.get_param(3);
+			s.size = ctx.get_param(4);
+			s.stripes = ctx.get_param(5);
+			s.octaves = ctx.get_param(6);
+			s.gain = ctx.get_param(7);
+			s.lacunarity = ctx.get_param(8);
+			s.slope = ctx.get_param(9);
+			s.follow = ctx.get_param(10);
+			s.detail = ctx.get_param(11);
+			s.weight = ctx.get_param(12);
+			s.valley = ctx.get_param(13);
+			s.peak = ctx.get_param(14);
+			s.round_ridges = ctx.get_param(15);
+			s.round_creases = ctx.get_param(16);
+			s.seed = ctx.get_param(17);
+			if (!(s.step > 0.f) || !(s.size > 0.f) || !(s.slope > 0.f) || !(s.peak > s.valley) || s.octaves < 0 ||
+				s.octaves > 12) {
+				ctx.make_error(String(ZN_TTR("Gullies: step, size and slope must be > 0, peak > valley, octaves 0-12")));
+				return;
+			}
+			ctx.set_params(p);
+		};
+
+		t.process_buffer_func = [](Runtime::ProcessBufferContext &ctx) {
+			ZN_PROFILE_SCOPE_NAMED("NODE_GULLIES");
+			const Runtime::Buffer &xb = ctx.get_input(0);
+			const Runtime::Buffer &yb = ctx.get_input(1);
+			const Runtime::Buffer &zb = ctx.get_input(2);
+			Runtime::Buffer &out = ctx.get_output(0);
+			const Params p = ctx.get_params<Params>();
+			const ZN_FastNoiseLite &noise = *p.noise;
+			GulliesSettings s = p.settings;
+			s.octaves = gullies_octaves(s);
+			const float k = s.amplitude / s.step;
+			for (uint32_t i = 0; i < out.size; ++i) {
+				const float x = xb.data[i];
+				const float y = yb.data[i];
+				const float z = zb.data[i];
+				const float n0 = noise.get_noise_3d(x, y, z);
+				// the base's slope (m/m), by forward differences
+				const float nx = noise.get_noise_3d(x + s.step, y, z);
+				const float ny = noise.get_noise_3d(x, y + s.step, z);
+				const float nz = noise.get_noise_3d(x, y, z + s.step);
+				const float gx = (nx - n0) * k;
+				const float gy = (ny - n0) * k;
+				const float gz = (nz - n0) * k;
+				// the base is the mean of the four: a ridged noise's crest is a crease as sharp as a knife, which no mesh
+				// draws without teeth, and its two sides are planes; this turns it over `step` metres instead
+				const float mean = (n0 + nx + ny + nz) * 0.25f;
+				out.data[i] = gullies_height(s, x, y, z, mean, gx, gy, gz);
+			}
+		};
+
+		t.range_analysis_func = [](Runtime::RangeAnalysisContext &ctx) {
+			const Params p = ctx.get_params<Params>();
+			const GulliesSettings &s = p.settings;
+			// base noise range × amplitude, plus every octave at full depth either way
+			// (it is read a step further along each axis too)
+			const Interval ahead(0.f, s.step);
+			const Interval base =
+					get_fnl_range_3d(
+							*p.noise, ctx.get_input(0) + ahead, ctx.get_input(1) + ahead, ctx.get_input(2) + ahead
+					) *
+					s.amplitude;
+			float gullies = 0.f;
+			float amp = s.depth;
+			for (int o = 0; o < s.octaves; ++o) {
+				gullies += std::abs(amp);
 				amp *= s.gain;
 			}
 			ctx.set_output(0, base + Interval(-gullies, gullies));

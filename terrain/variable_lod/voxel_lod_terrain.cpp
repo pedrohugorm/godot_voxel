@@ -369,6 +369,30 @@ void VoxelLodTerrain::_b_regenerate_area(AABB aabb) {
 	post_edit_modifiers(box);
 }
 
+int VoxelLodTerrain::_b_set_lod_block(Ref<godot::VoxelBuffer> buffer, Vector3i block_position, int lod_index) {
+	ERR_FAIL_COND_V(buffer.is_null(), 0);
+	ERR_FAIL_INDEX_V(lod_index, get_lod_count(), 0);
+	const int block_size = _data->get_block_size();
+	ERR_FAIL_COND_V(buffer->get_buffer().get_size() != Vector3iUtil::create(block_size), 0);
+	{
+		VoxelLodTerrainUpdateData::Lod &lod = _update_data->state.lods[lod_index];
+		MutexLock lock(lod.loading_blocks_mutex);
+		if (lod.loading_blocks.find(block_position) != lod.loading_blocks.end()) {
+			return 2;
+		}
+	}
+	std::shared_ptr<VoxelBuffer> voxels = make_shared_instance<VoxelBuffer>(VoxelBuffer::ALLOCATOR_POOL);
+	buffer->get_buffer().copy_to(*voxels, false);
+	if (!_data->set_loaded_block_voxels(block_position, lod_index, voxels)) {
+		return 0;
+	}
+	MutexLock lock(_update_data->state.changed_generated_areas_mutex);
+	_update_data->state.changed_generated_areas.push_back(
+			Box3i(block_position * (block_size << lod_index), Vector3iUtil::create(block_size << lod_index))
+	);
+	return 1;
+}
+
 PackedInt32Array VoxelLodTerrain::_b_take_applied_mesh_blocks() {
 	PackedInt32Array a;
 	a.resize(_applied_mesh_blocks.size());
@@ -4017,6 +4041,9 @@ void VoxelLodTerrain::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_collision_build_stats"), &Self::get_collision_build_stats);
 	ClassDB::bind_method(D_METHOD("get_mesh_apply_stats"), &Self::get_mesh_apply_stats);
 	ClassDB::bind_method(D_METHOD("regenerate_area", "area_in_voxels"), &Self::_b_regenerate_area);
+	ClassDB::bind_method(
+			D_METHOD("set_lod_block", "buffer", "block_position", "lod_index"), &Self::_b_set_lod_block
+	);
 	ClassDB::bind_method(D_METHOD("take_applied_mesh_blocks"), &Self::_b_take_applied_mesh_blocks);
 
 	// Normalmaps

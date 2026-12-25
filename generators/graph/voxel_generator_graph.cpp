@@ -19,6 +19,7 @@
 #include "../../util/string/format.h"
 #include "node_type_db.h"
 #include "voxel_graph_function.h"
+#include "voxel_gullies.h"
 
 #ifdef ZN_GODOT
 #include "../../util/godot/core/callable_mp.h"
@@ -2499,8 +2500,405 @@ void VoxelGeneratorGraph::load_graph_from_variant_data(Dictionary data) {
 	}
 }
 
+namespace {
+
+// The box round a square of points, each `margin` metres either way along its direction
+struct SolveBox {
+	math::Interval x, y, z;
+	bool empty = true;
+
+	void add(const double *d, double r) {
+		const float px = d[0] * r;
+		const float py = d[1] * r;
+		const float pz = d[2] * r;
+		if (empty) {
+			x = math::Interval::from_single_value(px);
+			y = math::Interval::from_single_value(py);
+			z = math::Interval::from_single_value(pz);
+			empty = false;
+			return;
+		}
+		x.add_point(px);
+		y.add_point(py);
+		z.add_point(pz);
+	}
+};
+
+inline Span<const float> first_of(const StdVector<float> &values, unsigned int count) {
+	return Span<const float>(values.data(), 0, count);
+}
+
+// As the sphere node works out a distance: in floats, whose rounding then cancels against the SDF's
+inline float float_length(float x, float y, float z) {
+	return Math::sqrt(math::squared(x) + math::squared(y) + math::squared(z));
+}
+
+} // namespace
+
+int64_t VoxelGeneratorGraph::_b_solve_radii(
+		int64_t p_dirs,
+		int64_t p_radii,
+		int width,
+		int height,
+		int block,
+		float spread,
+		float tolerance,
+		int max_steps,
+		float finest
+) {
+	const GulliesFinest limit(finest);
+	const double *dirs = reinterpret_cast<const double *>(p_dirs);
+	double *radii = reinterpret_cast<double *>(p_radii);
+	ERR_FAIL_COND_V(dirs == nullptr || radii == nullptr || width < 1 || height < 1 || block < 1, -1);
+
+	std::shared_ptr<Runtime> runtime_ptr;
+	{
+		RWLockRead rlock(_runtime_lock);
+		runtime_ptr = _runtime;
+	}
+	ERR_FAIL_COND_V(runtime_ptr == nullptr || runtime_ptr->sdf_output_buffer_index == -1, -1);
+	pg::Runtime &runtime = runtime_ptr->runtime;
+	Cache &cache = get_tls_cache();
+
+	const unsigned int capacity = block * block;
+	cache.x_cache.resize(capacity);
+	cache.y_cache.resize(capacity);
+	cache.z_cache.resize(capacity);
+
+	// what a point held the step before: its radius, and the ground's there
+	struct Point {
+		unsigned int index;
+		double r;
+		double r_before;
+		double g_before;
+		bool has_before;
+		// the nearest radii known to be in the ground and out of it, the ground's surface between them
+		double under = -1.0;
+		double over = -1.0;
+
+		void saw(double g) {
+			(g < r ? over : under) = r;
+		}
+		// `next`, or halfway between the two where that is past either, or the search goes on without closing in
+		double kept(double next, bool halve) const {
+			const bool between = under > 0.0 && over > under;
+			return between && (halve || next <= under || next >= over) ? 0.5 * (under + over) : next;
+		}
+	};
+	// steps after which a point between two known radii is halved to: a field cut off at a distance (a carve's) leads
+	// round in circles
+	const int halve_from = 8;
+	static thread_local StdVector<Point> points;
+	const unsigned int sdf_output = runtime_ptr->sdf_output_index;
+	int64_t evaluated = 0;
+
+	for (int by = 0; by < height; by += block) {
+		for (int bx = 0; bx < width; bx += block) {
+			points.clear();
+			for (int y = by; y < math::min(by + block, height); ++y) {
+				for (int x = bx; x < math::min(bx + block, width); ++x) {
+					const unsigned int i = x + y * width;
+					points.push_back(Point{ i, radii[i], 0.0, 0.0, false });
+				}
+			}
+
+			// the operations this square needs, for as far as its points may move
+			double margin = spread;
+			const auto analyze = [&]() {
+				SolveBox box;
+				for (const Point &p : points) {
+					const double *d = dirs + p.index * 3;
+					box.add(d, p.r - margin);
+					box.add(d, p.r + margin);
+				}
+				runtime.prepare_state(cache.state, capacity, false);
+				QueryInputs<math::Interval> ranges(*runtime_ptr, box.x, box.y, box.z, math::Interval());
+				runtime.analyze_range(cache.state, ranges.get());
+				runtime.generate_optimized_execution_map(
+						cache.state, cache.optimized_execution_map, Span<const unsigned int>(&sdf_output, 1), false
+				);
+			};
+			analyze();
+			static thread_local StdVector<double> analyzed;
+			analyzed.resize(points.size());
+			const auto keep_analyzed = [&]() {
+				for (unsigned int k = 0; k < points.size(); ++k) {
+					analyzed[k] = points[k].r;
+				}
+			};
+			keep_analyzed();
+
+			// where the ground is, seen from each of `at`: exact where the field's height does not change along the radius
+			static thread_local StdVector<double> ground;
+			const auto look = [&](const StdVector<Point> &at) {
+				const unsigned int count = at.size();
+				for (unsigned int k = 0; k < count; ++k) {
+					const double *d = dirs + at[k].index * 3;
+					cache.x_cache[k] = d[0] * at[k].r;
+					cache.y_cache[k] = d[1] * at[k].r;
+					cache.z_cache[k] = d[2] * at[k].r;
+				}
+				runtime.prepare_state(cache.state, count, false);
+				QueryInputs<Span<const float>> inputs(
+						*runtime_ptr,
+						first_of(cache.x_cache, count),
+						first_of(cache.y_cache, count),
+						first_of(cache.z_cache, count),
+						Span<const float>()
+				);
+				runtime.generate_set(cache.state, inputs.get(), false, &cache.optimized_execution_map);
+				evaluated += count;
+				const pg::Runtime::Buffer &sdf = cache.state.get_buffer(runtime_ptr->sdf_output_buffer_index);
+				ground.resize(count);
+				for (unsigned int k = 0; k < count; ++k) {
+					const float s = sdf.is_constant ? sdf.constant_value : sdf.data[k];
+					ground[k] =
+							double(float_length(cache.x_cache[k], cache.y_cache[k], cache.z_cache[k])) - double(s);
+				}
+			};
+
+			// Every point once, then one in four again from about a metre off: the rate the height changes at along the
+			// radius is nearly its neighbours', so the other three are put right by it without being looked at twice.
+			{
+				static thread_local StdVector<Point> probes;
+				static thread_local StdVector<double> seen;
+				static thread_local StdVector<double> rates;
+				look(points);
+				seen = ground;
+				double most = 0.0;
+				for (unsigned int k = 0; k < points.size(); ++k) {
+					most = math::max(most, math::abs(seen[k] - points[k].r));
+				}
+				const int cols = math::min(bx + block, width) - bx;
+				const int probe_cols = (cols + 1) / 2;
+				const bool near = most <= margin && margin >= 1.0;
+				double low = 0.0;
+				double high = 0.0;
+				// the height goes along with the radius: a field cut off at a distance, which says nothing of how far
+				bool cut = false;
+				if (near && most > tolerance) {
+					probes.clear();
+					rates.clear();
+					for (unsigned int k = 0; k < points.size(); ++k) {
+						if (((k % cols) & 1) != 0 || ((k / cols) & 1) != 0) {
+							continue;
+						}
+						Point p = points[k];
+						const double move = seen[k] - p.r;
+						p.r_before = p.r;
+						p.g_before = seen[k];
+						p.r = math::abs(move) >= 1.0 ? seen[k] : p.r + (move < 0.0 ? -1.0 : 1.0);
+						probes.push_back(p);
+					}
+					look(probes);
+					low = 1.0;
+					high = -1.0;
+					for (unsigned int k = 0; k < probes.size(); ++k) {
+						const Point &p = probes[k];
+						const double found = (ground[k] - p.g_before) / (p.r - p.r_before);
+						cut = cut || found > 0.75;
+						const double rate = math::clamp(found, -1.0, 0.75);
+						rates.push_back(rate);
+						low = math::min(low, rate);
+						high = math::max(high, rate);
+					}
+				}
+				unsigned int left = 0;
+				bool outside = false;
+				for (unsigned int k = 0; k < points.size(); ++k) {
+					Point p = points[k];
+					const double move = seen[k] - p.r;
+					if (math::abs(move) <= tolerance) {
+						radii[p.index] = seen[k];
+						continue;
+					}
+					const double rate = near ? rates[(k / cols) / 2 * probe_cols + (k % cols) / 2] : 0.0;
+					const double next = p.r + move / (1.0 - rate);
+					radii[p.index] = next;
+					// what it can be off by: no more than the rates in this square differ, and what floats this far
+					// from the middle leave uncertain
+					if (near && !cut && math::abs(move) * (high - low + 0.05) / (1.0 - high) <= tolerance) {
+						continue;
+					}
+					const double from = analyzed[k];
+					p.saw(seen[k]);
+					p.r_before = p.r;
+					p.g_before = seen[k];
+					p.has_before = true;
+					p.r = next;
+					outside = outside || math::abs(next - from) > margin;
+					analyzed[left] = from;
+					points[left] = p;
+					++left;
+				}
+				points.resize(left);
+				if (outside && left > 0) {
+					margin = math::max(margin * 2.0, most);
+					analyze();
+					keep_analyzed();
+				}
+			}
+
+			for (int step = 2; step < max_steps && points.size() > 0; ++step) {
+				const unsigned int count = points.size();
+				look(points);
+
+				unsigned int left = 0;
+				bool outside = false;
+				for (unsigned int k = 0; k < count; ++k) {
+					Point p = points[k];
+					const double g = ground[k];
+					const double move = g - p.r;
+					if (math::abs(move) <= tolerance) {
+						radii[p.index] = g;
+						continue;
+					}
+					// the rate it does change at, from the last two readings (Aitken), kept where a step can't run off
+					double rate = 0.0;
+					if (p.has_before && math::abs(p.r - p.r_before) > 0.05) {
+						rate = math::clamp((g - p.g_before) / (p.r - p.r_before), -1.0, 0.75);
+					}
+					p.saw(g);
+					const double next = p.kept(p.r + move / (1.0 - rate), step >= halve_from);
+					radii[p.index] = next;
+					p.r_before = p.r;
+					p.g_before = g;
+					p.has_before = true;
+					p.r = next;
+					const double from = analyzed[k];
+					outside = outside || math::abs(next - from) > margin;
+					analyzed[left] = from;
+					points[left] = p;
+					++left;
+				}
+				points.resize(left);
+				if (outside && left > 0) {
+					// past the area analyzed: again, for twice the way
+					margin *= 2.0;
+					analyze();
+					keep_analyzed();
+				}
+			}
+		}
+	}
+	return evaluated;
+}
+
+bool VoxelGeneratorGraph::_b_evaluate_at(
+		int64_t p_dirs,
+		int64_t p_radii,
+		int width,
+		int height,
+		int block,
+		int64_t p_out_sdf,
+		int64_t p_out_texture,
+		float finest
+) {
+	const GulliesFinest limit(finest);
+	const double *dirs = reinterpret_cast<const double *>(p_dirs);
+	const double *radii = reinterpret_cast<const double *>(p_radii);
+	float *out_sdf = reinterpret_cast<float *>(p_out_sdf);
+	uint8_t *out_texture = reinterpret_cast<uint8_t *>(p_out_texture);
+	ERR_FAIL_COND_V(dirs == nullptr || radii == nullptr || width < 1 || height < 1 || block < 1, false);
+
+	std::shared_ptr<Runtime> runtime_ptr;
+	{
+		RWLockRead rlock(_runtime_lock);
+		runtime_ptr = _runtime;
+	}
+	ERR_FAIL_COND_V(runtime_ptr == nullptr || runtime_ptr->sdf_output_buffer_index == -1, false);
+	pg::Runtime &runtime = runtime_ptr->runtime;
+	Cache &cache = get_tls_cache();
+
+	const unsigned int capacity = block * block;
+	cache.x_cache.resize(capacity);
+	cache.y_cache.resize(capacity);
+	cache.z_cache.resize(capacity);
+
+	SmallVector<unsigned int, pg::Runtime::MAX_OUTPUTS> outputs;
+	if (out_sdf != nullptr) {
+		outputs.push_back(runtime_ptr->sdf_output_index);
+	}
+	const bool textured = out_texture != nullptr && runtime_ptr->single_texture_output_index != -1;
+	if (textured) {
+		outputs.push_back(runtime_ptr->single_texture_output_index);
+	} else if (out_texture != nullptr) {
+		memset(out_texture, 0, size_t(width) * height);
+	}
+	if (outputs.size() == 0) {
+		return true;
+	}
+
+	for (int by = 0; by < height; by += block) {
+		for (int bx = 0; bx < width; bx += block) {
+			const int ex = math::min(bx + block, width);
+			const int ey = math::min(by + block, height);
+			SolveBox box;
+			unsigned int count = 0;
+			for (int y = by; y < ey; ++y) {
+				for (int x = bx; x < ex; ++x) {
+					const unsigned int i = x + y * width;
+					box.add(dirs + i * 3, radii[i]);
+					cache.x_cache[count] = dirs[i * 3] * radii[i];
+					cache.y_cache[count] = dirs[i * 3 + 1] * radii[i];
+					cache.z_cache[count] = dirs[i * 3 + 2] * radii[i];
+					++count;
+				}
+			}
+			runtime.prepare_state(cache.state, count, false);
+			{
+				QueryInputs<math::Interval> ranges(*runtime_ptr, box.x, box.y, box.z, math::Interval());
+				runtime.analyze_range(cache.state, ranges.get());
+				runtime.generate_optimized_execution_map(
+						cache.state, cache.optimized_execution_map, to_span(outputs), false
+				);
+			}
+			QueryInputs<Span<const float>> inputs(
+					*runtime_ptr,
+					first_of(cache.x_cache, count),
+					first_of(cache.y_cache, count),
+					first_of(cache.z_cache, count),
+					Span<const float>()
+			);
+			// an output the same everywhere in the square is read from its range: nothing writes its buffer then
+			const math::Interval sdf_range = cache.state.get_range(runtime_ptr->sdf_output_buffer_index);
+			const math::Interval texture_range = textured
+					? cache.state.get_range(runtime_ptr->single_texture_output_buffer_index)
+					: math::Interval();
+			runtime.generate_set(cache.state, inputs.get(), false, &cache.optimized_execution_map);
+			unsigned int k = 0;
+			for (int y = by; y < ey; ++y) {
+				for (int x = bx; x < ex; ++x) {
+					const unsigned int i = x + y * width;
+					if (out_sdf != nullptr) {
+						const pg::Runtime::Buffer &b = cache.state.get_buffer(runtime_ptr->sdf_output_buffer_index);
+						out_sdf[i] = sdf_range.is_single_value() ? sdf_range.min : b.data[k];
+					}
+					if (textured) {
+						const pg::Runtime::Buffer &b =
+								cache.state.get_buffer(runtime_ptr->single_texture_output_buffer_index);
+						const float v = texture_range.is_single_value() ? texture_range.min : b.data[k];
+						out_texture[i] = math::clamp(int(Math::round(v)), 0, 255);
+					}
+					++k;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 void VoxelGeneratorGraph::_bind_methods() {
 	using Self = VoxelGeneratorGraph;
+
+	ClassDB::bind_method(
+			D_METHOD("solve_radii", "dirs", "radii", "width", "height", "block", "spread", "tolerance", "max_steps", "finest"),
+			&Self::_b_solve_radii
+	);
+	ClassDB::bind_method(
+			D_METHOD("evaluate_at", "dirs", "radii", "width", "height", "block", "out_sdf", "out_texture", "finest"),
+			&Self::_b_evaluate_at
+	);
 
 	ClassDB::bind_method(D_METHOD("clear"), &Self::clear);
 	ClassDB::bind_method(D_METHOD("get_main_function"), &Self::get_main_function);

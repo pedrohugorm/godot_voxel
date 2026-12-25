@@ -102,6 +102,7 @@ public:
 		NODE_EROSION, // Starfall: base noise with gully erosion (voxel_erosion.h)
 		NODE_SITE_FIELD, // Starfall: the sites' pads and weights (voxel_site_field.h)
 		NODE_CARVE_FIELD, // Starfall: structures' envelopes carved into the ground (voxel_carve_field.h)
+		NODE_GULLIES, // Starfall: base noise with branching gullies (voxel_gullies.h)
 
 	// Optional features down (to avoid diffs in docs when building both versions)
 	// Keep in mind this enum's values should not be used in persistent context (saves)
