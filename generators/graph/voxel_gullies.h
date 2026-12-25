@@ -16,6 +16,7 @@
 // (World/Stack/Gullies.cs) gives the same floats bit for bit (the engine is built with -ffp-contract=off).
 
 #include <cstdint>
+#include <vector>
 
 namespace zylann::voxel {
 
@@ -57,6 +58,55 @@ public:
 
 private:
 	float _before;
+};
+
+// What narrows this thread's look (GulliesFinest), in metres; 0: nothing does.
+float gullies_finest();
+
+// This thread is making a height tile (a GulliesFinest lives).
+bool gullies_in_tile();
+
+// While it lives, the box of space the calling thread's range analysis is of. The intervals a node is given have lost how
+// x, y and z go together, and a box brought onto a sphere by them is half as wide again as it is.
+class GulliesBox {
+public:
+	GulliesBox(double x0, double y0, double z0, double x1, double y1, double z1);
+	~GulliesBox();
+	GulliesBox(const GulliesBox &) = delete;
+	GulliesBox &operator=(const GulliesBox &) = delete;
+
+	// the least corner and the greatest, or null
+	static const double *now();
+
+private:
+	double _box[6];
+	const double *_before;
+};
+
+// While it lives, the calling thread's Gullies nodes keep what they gave for each of up to `capacity` numbered points,
+// and give it again where a point is read at the same place: a solve looks at a point several times on its way down one
+// direction, and the mountains there depend on the direction alone.
+class GulliesKept {
+public:
+	// one node's: where each point was read, and what it gave
+	struct Node {
+		const void *noise;
+		GulliesSettings settings;
+		std::vector<float> x, y, z, height;
+	};
+
+	explicit GulliesKept(unsigned int capacity);
+	~GulliesKept();
+	GulliesKept(const GulliesKept &) = delete;
+	GulliesKept &operator=(const GulliesKept &) = delete;
+
+	// other points from now on
+	void clear();
+	// the numbers of the points the next look reads, in its order (kept by the caller while it does)
+	void look(const uint32_t *ids, unsigned int count);
+
+	// what this thread keeps for a node in a look of `count` points, and their numbers; null: nothing is kept
+	static Node *of(const void *noise, const GulliesSettings &settings, unsigned int count, const uint32_t *&ids);
 };
 
 } // namespace zylann::voxel

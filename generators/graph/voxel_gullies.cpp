@@ -1,16 +1,117 @@
 #include "voxel_gullies.h"
 #include <cmath>
+#include <limits>
 
 namespace zylann::voxel {
 
 static thread_local float g_gullies_finest = 0.f;
+static thread_local int g_gullies_tiles = 0;
 
 GulliesFinest::GulliesFinest(float finest) : _before(g_gullies_finest) {
 	g_gullies_finest = finest;
+	++g_gullies_tiles;
 }
 
 GulliesFinest::~GulliesFinest() {
 	g_gullies_finest = _before;
+	--g_gullies_tiles;
+}
+
+bool gullies_in_tile() {
+	return g_gullies_tiles > 0;
+}
+
+static thread_local const double *g_gullies_box = nullptr;
+
+GulliesBox::GulliesBox(double x0, double y0, double z0, double x1, double y1, double z1) :
+		_box{ x0, y0, z0, x1, y1, z1 }, _before(g_gullies_box) {
+	g_gullies_box = _box;
+}
+
+GulliesBox::~GulliesBox() {
+	g_gullies_box = _before;
+}
+
+const double *GulliesBox::now() {
+	return g_gullies_box;
+}
+
+float gullies_finest() {
+	return g_gullies_finest;
+}
+
+namespace {
+
+// a thread's, its arrays kept for its next solve
+struct KeptState {
+	std::vector<GulliesKept::Node> nodes;
+	unsigned int used = 0;
+	unsigned int capacity = 0; // 0: nothing is kept
+	const uint32_t *ids = nullptr;
+	unsigned int count = 0;
+};
+thread_local KeptState g_kept;
+
+bool same_settings(const GulliesSettings &a, const GulliesSettings &b) {
+	return a.amplitude == b.amplitude && a.step == b.step && a.depth == b.depth && a.size == b.size &&
+			a.stripes == b.stripes && a.octaves == b.octaves && a.gain == b.gain && a.lacunarity == b.lacunarity &&
+			a.slope == b.slope && a.follow == b.follow && a.detail == b.detail && a.weight == b.weight &&
+			a.valley == b.valley && a.peak == b.peak && a.round_ridges == b.round_ridges &&
+			a.round_creases == b.round_creases && a.seed == b.seed;
+}
+
+} // namespace
+
+GulliesKept::GulliesKept(unsigned int capacity) {
+	g_kept.capacity = capacity;
+	g_kept.used = 0;
+	g_kept.ids = nullptr;
+}
+
+GulliesKept::~GulliesKept() {
+	g_kept.capacity = 0;
+	g_kept.ids = nullptr;
+}
+
+void GulliesKept::clear() {
+	g_kept.used = 0;
+	g_kept.ids = nullptr;
+}
+
+void GulliesKept::look(const uint32_t *ids, unsigned int count) {
+	g_kept.ids = ids;
+	g_kept.count = count;
+}
+
+GulliesKept::Node *GulliesKept::of(
+		const void *noise,
+		const GulliesSettings &settings,
+		unsigned int count,
+		const uint32_t *&ids
+) {
+	KeptState &kept = g_kept;
+	if (kept.capacity == 0 || kept.ids == nullptr || kept.count != count) {
+		return nullptr;
+	}
+	ids = kept.ids;
+	for (unsigned int i = 0; i < kept.used; ++i) {
+		Node &n = kept.nodes[i];
+		if (n.noise == noise && same_settings(n.settings, settings)) {
+			return &n;
+		}
+	}
+	if (kept.used == kept.nodes.size()) {
+		kept.nodes.emplace_back();
+	}
+	Node &n = kept.nodes[kept.used++];
+	n.noise = noise;
+	n.settings = settings;
+	// read nowhere yet: no place is near this one
+	n.x.assign(kept.capacity, std::numeric_limits<float>::infinity());
+	n.y.resize(kept.capacity);
+	n.z.resize(kept.capacity);
+	n.height.resize(kept.capacity);
+	return &n;
 }
 
 int gullies_octaves(const GulliesSettings &s) {

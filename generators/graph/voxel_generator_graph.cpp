@@ -784,6 +784,7 @@ VoxelGenerator::Result VoxelGeneratorGraph::generate_block(VoxelGenerator::Voxel
 							math::Interval(gmin.z, gmax.z),
 							sdf_input_range
 					);
+					const GulliesBox box(gmin.x, gmin.y, gmin.z, gmax.x, gmax.y, gmax.z);
 					runtime.analyze_range(cache.state, range_inputs.get());
 				}
 
@@ -2147,6 +2148,7 @@ math::Interval VoxelGeneratorGraph::debug_analyze_range(
 
 	// Note, buffer size is irrelevant here, because range analysis doesn't use buffers
 	runtime.prepare_state(cache.state, 1, false);
+	const GulliesBox box(min_pos.x, min_pos.y, min_pos.z, max_pos.x, max_pos.y, max_pos.z);
 	runtime.analyze_range(cache.state, query_inputs.get());
 	if (optimize_execution_map) {
 		runtime.generate_optimized_execution_map(cache.state, cache.optimized_execution_map, true);
@@ -2591,10 +2593,14 @@ int64_t VoxelGeneratorGraph::_b_solve_radii(
 	static thread_local StdVector<Point> points;
 	const unsigned int sdf_output = runtime_ptr->sdf_output_index;
 	int64_t evaluated = 0;
+	// the mountains a direction has, worked out at its first look and not again at the next ones
+	GulliesKept kept(capacity);
+	static thread_local StdVector<uint32_t> ids;
 
 	for (int by = 0; by < height; by += block) {
 		for (int bx = 0; bx < width; bx += block) {
 			points.clear();
+			kept.clear();
 			for (int y = by; y < math::min(by + block, height); ++y) {
 				for (int x = bx; x < math::min(bx + block, width); ++x) {
 					const unsigned int i = x + y * width;
@@ -2632,12 +2638,16 @@ int64_t VoxelGeneratorGraph::_b_solve_radii(
 			static thread_local StdVector<double> ground;
 			const auto look = [&](const StdVector<Point> &at) {
 				const unsigned int count = at.size();
+				ids.resize(count);
 				for (unsigned int k = 0; k < count; ++k) {
-					const double *d = dirs + at[k].index * 3;
+					const unsigned int i = at[k].index;
+					const double *d = dirs + i * 3;
 					cache.x_cache[k] = d[0] * at[k].r;
 					cache.y_cache[k] = d[1] * at[k].r;
 					cache.z_cache[k] = d[2] * at[k].r;
+					ids[k] = (i / width - by) * block + i % width - bx;
 				}
+				kept.look(ids.data(), count);
 				runtime.prepare_state(cache.state, count, false);
 				QueryInputs<Span<const float>> inputs(
 						*runtime_ptr,
