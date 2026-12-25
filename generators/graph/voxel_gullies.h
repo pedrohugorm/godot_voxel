@@ -16,6 +16,7 @@
 // (World/Stack/Gullies.cs) gives the same floats bit for bit (the engine is built with -ffp-contract=off).
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace zylann::voxel {
@@ -41,8 +42,20 @@ struct GulliesSettings {
 	int seed;
 };
 
+// The heights of `count` points, several worked out side by side (what a point gets does not depend on which).
 // n0: the base noise there, the mean of it at the point and a step along each axis; gx, gy, gz: the raised base's slope (m/m)
-float gullies_height(const GulliesSettings &s, float x, float y, float z, float n0, float gx, float gy, float gz);
+void gullies_heights(
+		const GulliesSettings &s,
+		unsigned int count,
+		const float *x,
+		const float *y,
+		const float *z,
+		const float *n0,
+		const float *gx,
+		const float *gy,
+		const float *gz,
+		float *out
+);
 
 // How many of the octaves are at least as wide as what this thread is asked for (GulliesFinest).
 int gullies_octaves(const GulliesSettings &s);
@@ -81,6 +94,42 @@ public:
 private:
 	double _box[6];
 	const double *_before;
+};
+
+// While it lives, the calling thread's Gullies nodes on a sphere (their `radius`) give heights read between the points of
+// a grid laid on the sphere over a box, `spacing` metres apart, each worked out once: enough to tell which voxels are far
+// from the ground, for as many voxels as lie over one another.
+class GulliesRough {
+public:
+	struct Grid {
+		uint32_t serial; // whose (a compiled node's)
+		int up; // the axis nearest to up, worked out from the other two
+		double sign;
+		int32_t i0, j0;
+		int ni, nj;
+		std::vector<float> height; // NaN: not worked out yet
+	};
+
+	// x0..z1: the box, whose corners bound it on the sphere only where it is small for its way from the middle: `fits`
+	GulliesRough(double x0, double y0, double z0, double x1, double y1, double z1, double spacing);
+	~GulliesRough();
+	GulliesRough(const GulliesRough &) = delete;
+	GulliesRough &operator=(const GulliesRough &) = delete;
+
+	static bool fits(double x0, double y0, double z0, double x1, double y1, double z1);
+
+	// the one that lives on this thread, or null
+	static GulliesRough *now();
+	double spacing() const {
+		return _spacing;
+	}
+	// a node's grid on its sphere; null: none can be laid
+	Grid *of(uint32_t serial, double radius);
+
+private:
+	double _box[6];
+	double _spacing;
+	GulliesRough *_before;
 };
 
 // While it lives, the calling thread's Gullies nodes keep what they gave for each of up to `capacity` numbered points,

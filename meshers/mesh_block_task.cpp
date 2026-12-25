@@ -74,6 +74,7 @@ void copy_block_and_neighbors(
 		int min_padding,
 		int max_padding,
 		int channels_mask,
+		bool near_surface_only,
 		Ref<VoxelGenerator> generator,
 		const VoxelData &voxel_data,
 		uint8_t lod_index,
@@ -210,7 +211,12 @@ void copy_block_and_neighbors(
 
 #ifdef VOXEL_ENABLE_MODIFIERS
 		const VoxelModifierStack &modifiers = voxel_data.get_modifiers();
+		// a modifier may bring the surface anywhere
+		near_surface_only = near_surface_only && modifiers.is_empty();
 #endif
+		// edited voxels beside generated ones may cross the surface between the two
+		near_surface_only =
+				near_surface_only && boxes_to_generate.size() == 1 && boxes_to_generate[0].size == dst.get_size();
 
 		for (const Box3i &box : boxes_to_generate) {
 			ZN_PROFILE_SCOPE_NAMED("Box");
@@ -220,7 +226,8 @@ void copy_block_and_neighbors(
 			// VoxelBuffer::CHANNEL_SDF);
 			VoxelGenerator::VoxelQueryData q{ generated_voxels,
 											  (box.position << lod_index) + origin_in_voxels_lod0,
-											  lod_index };
+											  lod_index,
+											  near_surface_only };
 
 			if (generator.is_valid()) {
 				generator->generate_block(q);
@@ -410,6 +417,7 @@ void MeshBlockTask::gather_voxels_gpu(zylann::ThreadedTaskContext &ctx) {
 			min_padding,
 			max_padding,
 			mesher->get_used_channels_mask(),
+			false,
 			meshing_dependency->generator,
 			*data,
 			lod_index,
@@ -479,6 +487,7 @@ void MeshBlockTask::gather_voxels_cpu() {
 			min_padding,
 			max_padding,
 			mesher->get_used_channels_mask(),
+			mesher->reads_only_near_surface(),
 			meshing_dependency->generator,
 			*data,
 			lod_index,

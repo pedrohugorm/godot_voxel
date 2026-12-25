@@ -158,6 +158,11 @@ void VoxelModifierStack::remove_modifier(uint32_t id) {
 	_modifiers.erase(map_it);
 }
 
+bool VoxelModifierStack::is_empty() const {
+	RWLockRead lock(_stack_lock);
+	return _stack.empty();
+}
+
 bool VoxelModifierStack::has_modifier(uint32_t id) const {
 	return _modifiers.find(id) != _modifiers.end();
 }

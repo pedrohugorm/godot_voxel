@@ -61,22 +61,100 @@ inline bool gullies_base(const ZN_FastNoiseLite &noise, ::fast_noise_lite::FastN
 	return true;
 }
 
-// Starfall: the Gullies node at one point, `read` giving its base noise.
+// Starfall: the Gullies node at `count` points, `read` giving its base noise.
 template <typename Read_F>
-inline float gullies_at(const Read_F &read, const GulliesSettings &s, float x, float y, float z) {
+inline void gullies_at(
+		const Read_F &read,
+		const GulliesSettings &s,
+		unsigned int count,
+		const float *x,
+		const float *y,
+		const float *z,
+		float *out
+) {
 	const float k = s.amplitude / s.step;
-	const float n0 = read(x, y, z);
-	// the base's slope (m/m), by forward differences
-	const float nx = read(x + s.step, y, z);
-	const float ny = read(x, y + s.step, z);
-	const float nz = read(x, y, z + s.step);
-	const float gx = (nx - n0) * k;
-	const float gy = (ny - n0) * k;
-	const float gz = (nz - n0) * k;
-	// the base is the mean of the four: a ridged noise's crest is a crease as sharp as a knife, which no mesh
-	// draws without teeth, and its two sides are planes; this turns it over `step` metres instead
-	const float mean = (n0 + nx + ny + nz) * 0.25f;
-	return gullies_height(s, x, y, z, mean, gx, gy, gz);
+	constexpr unsigned int chunk = 256;
+	float mean[chunk], gx[chunk], gy[chunk], gz[chunk];
+	for (unsigned int from = 0; from < count; from += chunk) {
+		const unsigned int n = math::min(count - from, chunk);
+		for (unsigned int i = 0; i < n; ++i) {
+			const float px = x[from + i];
+			const float py = y[from + i];
+			const float pz = z[from + i];
+			const float n0 = read(px, py, pz);
+			// the base's slope (m/m), by forward differences
+			const float nx = read(px + s.step, py, pz);
+			const float ny = read(px, py + s.step, pz);
+			const float nz = read(px, py, pz + s.step);
+			gx[i] = (nx - n0) * k;
+			gy[i] = (ny - n0) * k;
+			gz[i] = (nz - n0) * k;
+			// the base is the mean of the four: a ridged noise's crest is a crease as sharp as a knife, which no mesh
+			// draws without teeth, and its two sides are planes; this turns it over `step` metres instead
+			mean[i] = (n0 + nx + ny + nz) * 0.25f;
+		}
+		gullies_heights(s, n, x + from, y + from, z + from, mean, gx, gy, gz, out + from);
+	}
+}
+
+// Starfall: what a Gullies node read on the sphere of `radius` gives, between the points of a grid on it (GulliesRough).
+template <typename Read_F>
+inline void gullies_rough(
+		const Read_F &read,
+		const GulliesSettings &s,
+		double radius,
+		double spacing,
+		GulliesRough::Grid &grid,
+		unsigned int count,
+		const float *const *at,
+		float *out
+) {
+	const int u = (grid.up + 1) % 3;
+	const int v = (grid.up + 2) % 3;
+	const double inv = 1.0 / spacing;
+	static thread_local StdVector<uint32_t> cells;
+	static thread_local StdVector<uint32_t> missing;
+	static thread_local StdVector<float> points;
+	cells.resize(count);
+	missing.clear();
+	for (unsigned int k = 0; k < count; ++k) {
+		const int i = math::clamp(int(std::floor(double(at[u][k]) * inv)) - grid.i0, 0, grid.ni - 2);
+		const int j = math::clamp(int(std::floor(double(at[v][k]) * inv)) - grid.j0, 0, grid.nj - 2);
+		const uint32_t cell = i + j * grid.ni;
+		cells[k] = cell;
+		for (const uint32_t p : { cell, cell + 1, cell + grid.ni, cell + grid.ni + 1 }) {
+			if (std::isnan(grid.height[p])) {
+				grid.height[p] = 0.f; // asked for once
+				missing.push_back(p);
+			}
+		}
+	}
+	if (missing.size() > 0) {
+		const unsigned int n = missing.size();
+		points.resize(n * 4);
+		float *p[3] = { points.data(), points.data() + n, points.data() + 2 * n };
+		float *heights = points.data() + 3 * n;
+		for (unsigned int k = 0; k < n; ++k) {
+			const double a = (grid.i0 + int(missing[k] % grid.ni)) * spacing;
+			const double b = (grid.j0 + int(missing[k] / grid.ni)) * spacing;
+			p[u][k] = a;
+			p[v][k] = b;
+			p[grid.up][k] = grid.sign * std::sqrt(math::max(radius * radius - a * a - b * b, 0.0));
+		}
+		gullies_at(read, s, n, p[0], p[1], p[2], heights);
+		for (unsigned int k = 0; k < n; ++k) {
+			grid.height[missing[k]] = heights[k];
+		}
+	}
+	for (unsigned int k = 0; k < count; ++k) {
+		const uint32_t cell = cells[k];
+		const float fi = double(at[u][k]) * inv - (grid.i0 + int(cell % grid.ni));
+		const float fj = double(at[v][k]) * inv - (grid.j0 + int(cell / grid.ni));
+		const float *h = grid.height.data() + cell;
+		const float a = h[0] + (h[1] - h[0]) * fi;
+		const float b = h[grid.ni] + (h[grid.ni + 1] - h[grid.ni]) * fi;
+		out[k] = a + (b - a) * fj;
+	}
 }
 
 // Starfall: what a Gullies node read on the sphere of `radius` gives in a box, told from a grid of points of the sphere's
@@ -196,10 +274,13 @@ inline bool gullies_range_on_sphere(
 	}
 
 	const auto read = [&noise](float px, float py, float pz) { return noise.get_noise_3d(px, py, pz); };
-	float before[most];
-	float row[most];
-	bool before_has[most] = {};
-	bool row_has[most] = {};
+	float heights[most * most];
+	bool has[most * most] = {};
+	// the points not kept: worked out together, after
+	float asked[3][most * most];
+	Kept *asked_place[most * most];
+	uint16_t asked_index[most * most];
+	unsigned int asked_count = 0;
 	bool any = false;
 	float low = 0.f;
 	float high = 0.f;
@@ -212,7 +293,6 @@ inline bool gullies_range_on_sphere(
 			p[u] = grid * (i0 + i);
 			p[v] = grid * (j0 + j);
 			const double h2 = r2 - p[u] * p[u] - p[v] * p[v];
-			row_has[i] = false;
 			if (h2 <= 0.0) {
 				continue;
 			}
@@ -251,24 +331,42 @@ inline bool gullies_range_on_sphere(
 						  int8_t(doubled),
 						  i0 + i,
 						  j0 + j,
-						  gullies_at(read, s, float(p[0]), float(p[1]), float(p[2])) };
+						  0.f };
+				asked[0][asked_count] = p[0];
+				asked[1][asked_count] = p[1];
+				asked[2][asked_count] = p[2];
+				asked_place[asked_count] = &k;
+				asked_index[asked_count] = i + j * most;
+				++asked_count;
 			}
-			const float h = k.height;
-			row[i] = h;
-			row_has[i] = true;
+			heights[i + j * most] = k.height;
+			has[i + j * most] = true;
+		}
+	}
+	if (asked_count > 0) {
+		float found[most * most];
+		gullies_at(read, s, asked_count, asked[0], asked[1], asked[2], found);
+		for (unsigned int k = 0; k < asked_count; ++k) {
+			asked_place[k]->height = found[k];
+			heights[asked_index[k]] = found[k];
+		}
+	}
+	for (int j = 0; j < nj; ++j) {
+		for (int i = 0; i < ni; ++i) {
+			const int at = i + j * most;
+			if (!has[at]) {
+				continue;
+			}
+			const float h = heights[at];
 			low = any ? math::min(low, h) : h;
 			high = any ? math::max(high, h) : h;
 			any = true;
-			if (i > 0 && row_has[i - 1]) {
-				jump = math::max(jump, std::abs(h - row[i - 1]));
+			if (i > 0 && has[at - 1]) {
+				jump = math::max(jump, std::abs(h - heights[at - 1]));
 			}
-			if (j > 0 && before_has[i]) {
-				jump = math::max(jump, std::abs(h - before[i]));
+			if (j > 0 && has[at - most]) {
+				jump = math::max(jump, std::abs(h - heights[at - most]));
 			}
-		}
-		for (int i = 0; i < ni; ++i) {
-			before[i] = row[i];
-			before_has[i] = row_has[i];
 		}
 	}
 	if (!any) {
@@ -1396,27 +1494,51 @@ void register_noise_nodes(Span<NodeType> types) {
 			const auto read = [&](float px, float py, float pz) {
 				return narrowed ? base.GetNoise(real_t(px), real_t(py), real_t(pz)) * share : noise.get_noise_3d(px, py, pz);
 			};
+			GulliesRough *rough = p.radius > 0.f ? GulliesRough::now() : nullptr;
+			GulliesRough::Grid *grid = rough != nullptr ? rough->of(p.serial, p.radius) : nullptr;
+			if (grid != nullptr) {
+				const float *const at[3] = { xb.data, yb.data, zb.data };
+				gullies_rough(read, s, p.radius, rough->spacing(), *grid, out.size, at, out.data);
+				return;
+			}
+			if (kept == nullptr) {
+				gullies_at(read, s, out.size, xb.data, yb.data, zb.data, out.data);
+				return;
+			}
+			// the points not read there before, worked out together
+			static thread_local StdVector<uint32_t> fresh;
+			static thread_local StdVector<float> points;
+			fresh.clear();
 			for (uint32_t i = 0; i < out.size; ++i) {
-				const float x = xb.data[i];
-				const float y = yb.data[i];
-				const float z = zb.data[i];
-				if (kept != nullptr) {
-					const uint32_t id = ids[i];
-					// the same place, but for what floats leave uncertain of it (3 cm, 500 km from the middle)
-					if (std::abs(kept->x[id] - x) + std::abs(kept->y[id] - y) + std::abs(kept->z[id] - z) < 0.13f) {
-						out.data[i] = kept->height[id];
-						continue;
-					}
+				const uint32_t id = ids[i];
+				// the same place, but for what floats leave uncertain of it (3 cm, 500 km from the middle)
+				if (std::abs(kept->x[id] - xb.data[i]) + std::abs(kept->y[id] - yb.data[i]) +
+							std::abs(kept->z[id] - zb.data[i]) <
+					0.13f) {
+					out.data[i] = kept->height[id];
+				} else {
+					fresh.push_back(i);
 				}
-				const float height = gullies_at(read, s, x, y, z);
-				out.data[i] = height;
-				if (kept != nullptr) {
-					const uint32_t id = ids[i];
-					kept->x[id] = x;
-					kept->y[id] = y;
-					kept->z[id] = z;
-					kept->height[id] = height;
-				}
+			}
+			const unsigned int n = fresh.size();
+			points.resize(n * 4);
+			float *px = points.data();
+			float *py = px + n;
+			float *pz = py + n;
+			float *heights = pz + n;
+			for (unsigned int k = 0; k < n; ++k) {
+				px[k] = xb.data[fresh[k]];
+				py[k] = yb.data[fresh[k]];
+				pz[k] = zb.data[fresh[k]];
+			}
+			gullies_at(read, s, n, px, py, pz, heights);
+			for (unsigned int k = 0; k < n; ++k) {
+				const uint32_t id = ids[fresh[k]];
+				out.data[fresh[k]] = heights[k];
+				kept->x[id] = px[k];
+				kept->y[id] = py[k];
+				kept->z[id] = pz[k];
+				kept->height[id] = heights[k];
 			}
 		};
 

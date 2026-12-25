@@ -35,6 +35,11 @@ public:
 
 	int get_used_channels_mask() const override;
 
+	// a cell the surface goes through reads its corners, and the corners' neighbours for their normals
+	bool reads_only_near_surface() const override {
+		return true;
+	}
+
 	bool is_generating_collision_surface() const override;
 
 	void set_texturing_mode(TexturingMode mode);

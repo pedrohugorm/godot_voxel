@@ -160,6 +160,8 @@ public:
 
 private:
 	void _on_subresource_changed();
+	// Starfall: as generate_block, for a mesher that reads voxels by the surface alone
+	void _b_generate_block_near_surface(Ref<godot::VoxelBuffer> out_buffer, Vector3i origin_in_voxels, int lod);
 	float _b_generate_single(Vector3 pos);
 	Vector2 _b_debug_analyze_range(Vector3 min_pos, Vector3 max_pos) const;
 
@@ -318,6 +320,18 @@ private:
 	};
 
 	static Cache &get_tls_cache();
+
+	// Starfall: works out the voxels by the surface alone (VoxelQueryData::near_surface_only), the others only as far as to
+	// know their side of it. The block has just been analyzed in `cache`, whose execution map gives the SDF, and the
+	// texture where `textured`. False where that can't be told: then nothing was written, and the map is as it was.
+	bool generate_near_surface(
+			const Runtime &runtime_wrapper,
+			Cache &cache,
+			VoxelBuffer &out_buffer,
+			Vector3i origin,
+			unsigned int lod,
+			bool textured
+	);
 };
 
 } // namespace zylann::voxel

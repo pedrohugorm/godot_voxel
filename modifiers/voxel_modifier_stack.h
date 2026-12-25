@@ -33,6 +33,7 @@ public:
 
 	void remove_modifier(uint32_t id);
 	bool has_modifier(uint32_t id) const;
+	bool is_empty() const;
 	VoxelModifier *get_modifier(uint32_t id) const;
 	void apply(VoxelBuffer &voxels, AABB aabb) const;
 	void apply(float &sdf, Vector3f position) const;

@@ -64,6 +64,10 @@ public:
 		VoxelBuffer &voxel_buffer;
 		Vector3i origin_in_voxels;
 		uint32_t lod;
+		// Starfall: the voxels are for a mesher that reads them by the surface alone
+		// (VoxelMesher::reads_only_near_surface), and no one else sees them: a generator may leave the others at any value
+		// of the right side of the surface.
+		bool near_surface_only = false;
 	};
 
 	virtual Result generate_block(VoxelQueryData input);

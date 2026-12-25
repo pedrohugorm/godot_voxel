@@ -100,6 +100,12 @@ public:
 		return 0;
 	}
 
+	// Starfall: true if all this mesher reads of a voxel further than 2 from where the SDF changes sign (3 by the sides of
+	// the area, where transition cells are twice as wide) is which side of the surface it is on.
+	virtual bool reads_only_near_surface() const {
+		return false;
+	}
+
 	// Returns true if this mesher supports generating voxel data at multiple levels of detail.
 	virtual bool supports_lod() const {
 		return true;

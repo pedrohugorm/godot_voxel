@@ -2,6 +2,7 @@
 #include "../../constants/voxel_string_names.h"
 #include "../../storage/mixel4.h"
 #include "../../storage/voxel_buffer.h"
+#include "../../storage/voxel_buffer_gd.h"
 #include "../../util/containers/container_funcs.h"
 #include "../../util/godot/classes/engine.h"
 #include "../../util/godot/classes/image.h"
@@ -637,6 +638,287 @@ void fill_zx_integer_slice(
 
 } // namespace
 
+namespace {
+
+// one more voxel each way along an axis (`step`: how far apart its voxels are in the array), of what each has round it
+void spread_along(const StdVector<uint8_t> &from, StdVector<uint8_t> &to, int count, int step) {
+	const int total = from.size();
+	const int row = count * step;
+	for (int start = 0; start < total; start += row) {
+		const uint8_t *a = from.data() + start;
+		uint8_t *b = to.data() + start;
+		for (int i = 0; i < row; ++i) {
+			b[i] = a[i];
+		}
+		for (int i = 0; i < row - step; ++i) {
+			b[i] |= a[i + step];
+		}
+		for (int i = step; i < row; ++i) {
+			b[i] |= a[i - step];
+		}
+	}
+}
+
+} // namespace
+
+bool VoxelGeneratorGraph::generate_near_surface(
+		const Runtime &runtime_wrapper,
+		Cache &cache,
+		VoxelBuffer &out_buffer,
+		Vector3i origin,
+		unsigned int lod,
+		bool textured
+) {
+	ZN_PROFILE_SCOPE();
+	const pg::Runtime &runtime = runtime_wrapper.runtime;
+	const Vector3i bs = out_buffer.get_size();
+	const unsigned int volume = Vector3iUtil::get_volume_u64(bs);
+	const int stride = 1 << lod;
+	const float clip_threshold = _sdf_clip_threshold * stride;
+	const unsigned int sdf_output = runtime_wrapper.sdf_output_index;
+	const unsigned int sdf_buffer_index = runtime_wrapper.sdf_output_buffer_index;
+	const Vector3i end = origin + (bs << lod);
+	if (!GulliesRough::fits(origin.x, origin.y, origin.z, end.x, end.y, end.z)) {
+		return false;
+	}
+
+	struct Bench {
+		StdVector<float> sdf;
+		StdVector<uint32_t> list;
+		StdVector<uint8_t> done, near, near2, spare;
+		StdVector<uint8_t> texture;
+		pg::Runtime::ExecutionMap map;
+	};
+	static thread_local Bench b;
+	b.sdf.resize(volume);
+
+	const unsigned int capacity = cache.x_cache.size();
+	// the voxels of `list` worked out with `map`, `use` given each one's place in the array and in the buffers
+	const auto evaluate = [&](Span<const uint32_t> list, const pg::Runtime::ExecutionMap &map, const auto &use) {
+		for (unsigned int from = 0; from < list.size(); from += capacity) {
+			const unsigned int count = math::min<unsigned int>(list.size() - from, capacity);
+			for (unsigned int k = 0; k < count; ++k) {
+				const unsigned int i = list[from + k];
+				cache.y_cache[k] = origin.y + int(i % bs.y) * stride;
+				cache.x_cache[k] = origin.x + int(i / bs.y % bs.x) * stride;
+				cache.z_cache[k] = origin.z + int(i / (bs.y * bs.x)) * stride;
+			}
+			runtime.prepare_state(cache.state, count, false);
+			QueryInputs<Span<const float>> inputs(
+					runtime_wrapper,
+					Span<const float>(cache.x_cache.data(), 0, count),
+					Span<const float>(cache.y_cache.data(), 0, count),
+					Span<const float>(cache.z_cache.data(), 0, count),
+					Span<const float>()
+			);
+			runtime.generate_set(cache.state, inputs.get(), false, &map);
+			for (unsigned int k = 0; k < count; ++k) {
+				use(list[from + k], k);
+			}
+		}
+	};
+
+	// Where every voxel is, roughly. In parts, each with the operations it needs: most of a block is far enough from the
+	// ground for its part's range to say so.
+	const pg::Runtime::ExecutionMap &exact_map = cache.optimized_execution_map;
+	{
+		GulliesRough rough(origin.x, origin.y, origin.z, end.x, end.y, end.z, stride);
+		const int parts = 3;
+		for (int pz = 0; pz < parts; ++pz) {
+			for (int px = 0; px < parts; ++px) {
+				for (int py = 0; py < parts; ++py) {
+					const Vector3i rmin(bs.x * px / parts, bs.y * py / parts, bs.z * pz / parts);
+					const Vector3i rmax(bs.x * (px + 1) / parts, bs.y * (py + 1) / parts, bs.z * (pz + 1) / parts);
+					const Vector3i gmin = origin + (rmin << lod);
+					const Vector3i gmax = origin + (rmax << lod);
+					{
+						QueryInputs<math::Interval> ranges(
+								runtime_wrapper,
+								math::Interval(gmin.x, gmax.x),
+								math::Interval(gmin.y, gmax.y),
+								math::Interval(gmin.z, gmax.z),
+								math::Interval()
+						);
+						const GulliesBox box(gmin.x, gmin.y, gmin.z, gmax.x, gmax.y, gmax.z);
+						runtime.analyze_range(cache.state, ranges.get());
+					}
+					const math::Interval range = cache.state.get_range(sdf_buffer_index);
+					const bool over = range.min > clip_threshold;
+					const bool known = over || range.max < -clip_threshold || range.is_single_value();
+					const float value = over ? constants::SDF_FAR_OUTSIDE
+							: range.is_single_value() ? float(range.min)
+													  : constants::SDF_FAR_INSIDE;
+					b.list.clear();
+					for (int z = rmin.z; z < rmax.z; ++z) {
+						for (int x = rmin.x; x < rmax.x; ++x) {
+							unsigned int i = Vector3iUtil::get_zxy_index(x, rmin.y, z, bs.x, bs.y);
+							for (int y = rmin.y; y < rmax.y; ++y, ++i) {
+								if (known) {
+									b.sdf[i] = value;
+								} else {
+									b.list.push_back(i);
+								}
+							}
+						}
+					}
+					if (known) {
+						continue;
+					}
+					runtime.generate_optimized_execution_map(
+							cache.state, b.map, Span<const unsigned int>(&sdf_output, 1), false
+					);
+					evaluate(to_span(b.list), b.map, [&](unsigned int i, unsigned int k) {
+						b.sdf[i] = cache.state.get_buffer(sdf_buffer_index).data[k];
+					});
+				}
+			}
+		}
+	}
+
+	b.done.clear();
+	b.done.resize(volume, 0);
+	b.texture.resize(volume);
+	// The voxels of the list as they are, over the rough ones. Returns the most the two differ by.
+	const auto work_out = [&]() {
+		float most = 0.f;
+		evaluate(to_span(b.list), exact_map, [&](unsigned int i, unsigned int k) {
+			const float sdf = cache.state.get_buffer(sdf_buffer_index).data[k];
+			// a part known to be far off says no more than its side
+			if (math::abs(b.sdf[i]) < constants::SDF_FAR_OUTSIDE) {
+				most = math::max(most, math::abs(sdf - b.sdf[i]));
+			}
+			b.sdf[i] = sdf;
+			b.done[i] = 1;
+			if (textured) {
+				const float v = cache.state.get_buffer(runtime_wrapper.single_texture_output_buffer_index).data[k];
+				b.texture[i] = math::clamp(int(Math::round(v)), 0, 255);
+			}
+		});
+		return most;
+	};
+
+	// How far off the rough ones are, from some of those near the ground. One that is further from it than twice that is
+	// on the side it says.
+	b.list.clear();
+	unsigned int near_count = 0;
+	float nearest = constants::SDF_FAR_OUTSIDE;
+	for (unsigned int i = 0; i < volume; ++i) {
+		const float d = math::abs(b.sdf[i]);
+		nearest = math::min(nearest, d);
+		if (d < 2.f * stride && near_count++ % 16 == 0) {
+			b.list.push_back(i);
+		}
+	}
+	if (b.list.size() == 0) {
+		for (unsigned int i = 0; i < volume; i += 211) {
+			if (math::abs(b.sdf[i]) < constants::SDF_FAR_OUTSIDE) {
+				b.list.push_back(i);
+			}
+		}
+	}
+	const float least = 0.02f * stride;
+	float tolerance = 2.f * work_out() + least;
+
+	while (true) {
+		if (tolerance > 4.f * stride) {
+			// a field no grid can follow: every voxel for itself
+			return false;
+		}
+		// what each voxel may be: 1 out of the ground, 2 in it
+		b.near.resize(volume);
+		b.spare.resize(volume);
+		bool out = false;
+		bool in = false;
+		for (unsigned int i = 0; i < volume; ++i) {
+			const float t = b.done[i] ? 0.f : tolerance;
+			const uint8_t sides = uint8_t(b.sdf[i] > -t) | (uint8_t(b.sdf[i] <= t) << 1);
+			b.near[i] = sides;
+			out = out || (sides & 1) != 0;
+			in = in || (sides & 2) != 0;
+		}
+		b.list.clear();
+		if (out && in) {
+			// what there is up to 2 voxels round each, and up to 3 for the transition cells of the block's sides
+			for (int r = 0; r < 3; ++r) {
+				if (r == 2) {
+					b.near2 = b.near;
+				}
+				spread_along(b.near, b.spare, bs.y, 1);
+				spread_along(b.spare, b.near, bs.x, bs.y);
+				spread_along(b.near, b.spare, bs.z, bs.y * bs.x);
+				b.near.swap(b.spare);
+			}
+			const int side = 4;
+			unsigned int i = 0;
+			for (int z = 0; z < bs.z; ++z) {
+				for (int x = 0; x < bs.x; ++x) {
+					const bool by_side = z < side || z >= bs.z - side || x < side || x >= bs.x - side;
+					for (int y = 0; y < bs.y; ++y, ++i) {
+						const bool wide = by_side || y < side || y >= bs.y - side;
+						if ((wide ? b.near[i] : b.near2[i]) == 3 && !b.done[i]) {
+							b.list.push_back(i);
+						}
+					}
+				}
+			}
+		}
+		if (b.list.size() == 0) {
+			break;
+		}
+		const float most = work_out();
+		if (1.25f * most <= tolerance) {
+			break;
+		}
+		tolerance = 2.f * most + least;
+	}
+
+	Span<uint8_t> bytes;
+	if (out_buffer.get_channel_compression(VoxelBuffer::CHANNEL_SDF) != VoxelBuffer::COMPRESSION_NONE) {
+		out_buffer.decompress_channel(VoxelBuffer::CHANNEL_SDF);
+	}
+	ERR_FAIL_COND_V(!out_buffer.get_channel_as_bytes(VoxelBuffer::CHANNEL_SDF, bytes), false);
+	Span<float> sdf_out = bytes.reinterpret_cast_to<float>();
+	bool any_out = false;
+	bool any_in = false;
+	for (unsigned int i = 0; i < volume; ++i) {
+		any_out = any_out || b.sdf[i] > 0.f;
+		any_in = any_in || b.sdf[i] <= 0.f;
+	}
+	const float scale = VoxelBuffer::get_sdf_quantization_scale(VoxelBuffer::DEPTH_32_BIT);
+	for (unsigned int i = 0; i < volume; ++i) {
+		// no surface: all the same, which a mesher sees at once
+		sdf_out[i] = !any_in ? constants::SDF_FAR_OUTSIDE : !any_out ? constants::SDF_FAR_INSIDE : scale * b.sdf[i];
+	}
+	if (textured && any_in && any_out) {
+		if (out_buffer.get_channel_compression(VoxelBuffer::CHANNEL_INDICES) != VoxelBuffer::COMPRESSION_NONE) {
+			out_buffer.decompress_channel(VoxelBuffer::CHANNEL_INDICES);
+		}
+		ERR_FAIL_COND_V(!out_buffer.get_channel_as_bytes(VoxelBuffer::CHANNEL_INDICES, bytes), false);
+		uint8_t first = 0;
+		for (unsigned int i = 0; i < volume; ++i) {
+			if (b.done[i]) {
+				first = b.texture[i];
+				break;
+			}
+		}
+		// the others have one of theirs, so a block of one texture is known for it
+		for (unsigned int i = 0; i < volume; ++i) {
+			bytes[i] = b.done[i] ? b.texture[i] : first;
+		}
+	}
+	return true;
+}
+
+void VoxelGeneratorGraph::_b_generate_block_near_surface(
+		Ref<godot::VoxelBuffer> out_buffer,
+		Vector3i origin_in_voxels,
+		int lod
+) {
+	ERR_FAIL_COND(lod < 0 || lod >= int(constants::MAX_LOD));
+	ERR_FAIL_COND(out_buffer.is_null());
+	generate_block(VoxelQueryData{ out_buffer->get_buffer(), origin_in_voxels, uint32_t(lod), true });
+}
+
 VoxelGenerator::Result VoxelGeneratorGraph::generate_block(VoxelGenerator::VoxelQueryData input) {
 	std::shared_ptr<Runtime> runtime_ptr;
 	{
@@ -712,8 +994,16 @@ VoxelGenerator::Result VoxelGeneratorGraph::generate_block(VoxelGenerator::Voxel
 	const bool can_use_subdivision =
 			(bs.x % _subdivision_size == 0) && (bs.y % _subdivision_size == 0) && (bs.z % _subdivision_size == 0);
 
-	const Vector3i section_size =
-			_use_subdivision && can_use_subdivision ? Vector3iUtil::create(_subdivision_size) : bs;
+	// Starfall: a mesh's voxels, of which only those by the surface matter
+	const bool near_surface_only = input.near_surface_only && _use_optimized_execution_map && !_debug_clipped_blocks &&
+			runtime_ptr->sdf_output_index != -1 && runtime_ptr->type_output_index == -1 &&
+			runtime_ptr->sdf_input_index == -1 && runtime_ptr->weight_outputs_count == 0 &&
+			sdf_channel_depth == VoxelBuffer::DEPTH_32_BIT &&
+			(runtime_ptr->single_texture_output_index == -1 ||
+			 (_texture_mode == TEXTURE_MODE_SINGLE &&
+			  out_buffer.get_channel_depth(VoxelBuffer::CHANNEL_INDICES) == VoxelBuffer::DEPTH_8_BIT));
+
+	const Vector3i section_size = _use_subdivision && can_use_subdivision && !near_surface_only ? Vector3iUtil::create(_subdivision_size) : bs;
 	// ERR_FAIL_COND_V(bs.x % section_size != 0, result);
 	// ERR_FAIL_COND_V(bs.y % section_size != 0, result);
 	// ERR_FAIL_COND_V(bs.z % section_size != 0, result);
@@ -873,6 +1163,20 @@ VoxelGenerator::Result VoxelGeneratorGraph::generate_block(VoxelGenerator::Voxel
 					runtime.generate_optimized_execution_map(
 							cache.state, cache.optimized_execution_map, to_span(required_outputs), false
 					);
+				}
+
+				if (near_surface_only && !sdf_is_uniform) {
+					if (generate_near_surface(
+								*runtime_ptr,
+								cache,
+								out_buffer,
+								origin,
+								input.lod,
+								runtime_ptr->single_texture_output_index != -1 && !single_texture_is_uniform
+						)) {
+						continue;
+					}
+					runtime.prepare_state(cache.state, slice_buffer_size, false);
 				}
 
 				{
@@ -2908,6 +3212,11 @@ void VoxelGeneratorGraph::_bind_methods() {
 	ClassDB::bind_method(
 			D_METHOD("evaluate_at", "dirs", "radii", "width", "height", "block", "out_sdf", "out_texture", "finest"),
 			&Self::_b_evaluate_at
+	);
+
+	ClassDB::bind_method(
+			D_METHOD("generate_block_near_surface", "out_buffer", "origin_in_voxels", "lod"),
+			&Self::_b_generate_block_near_surface
 	);
 
 	ClassDB::bind_method(D_METHOD("clear"), &Self::clear);
